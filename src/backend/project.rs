@@ -16,10 +16,12 @@ use crate::backend::page::{Frontmatter, Page, PageData};
 
 const SCHEMA: u32 = 1;
 const MAPS_DIR: &str = "maps";
-/// Default folders for nation, player, and event pages.
+/// Default folders for nation, player, event, location, and conflict pages.
 pub(crate) const NATIONS_DIR: &str = "Nations";
 pub(crate) const PLAYERS_DIR: &str = "Players";
 pub(crate) const EVENTS_DIR: &str = "Events";
+pub(crate) const LOCATIONS_DIR: &str = "Locations";
+pub(crate) const CONFLICTS_DIR: &str = "Conflicts";
 const MAP_IMAGE_EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 
 pub(crate) fn parse_start_date(text: &str) -> Result<Option<NaiveDate>> {
@@ -29,7 +31,7 @@ pub(crate) fn parse_start_date(text: &str) -> Result<Option<NaiveDate>> {
     }
     NaiveDate::parse_from_str(text, "%Y-%m-%d")
         .map(Some)
-        .map_err(|_| MotError::new("Day 0 must be YYYY-MM-DD"))
+        .map_err(|_| MotError::new("Day 1 must be YYYY-MM-DD"))
 }
 
 /// Top-level event metadata stored in `project.json`.

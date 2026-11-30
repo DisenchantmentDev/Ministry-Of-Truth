@@ -69,6 +69,11 @@ pub(crate) fn rewrite_title_fields(frontmatter: &mut Frontmatter, old: &str, new
             rewrite_list(&mut meta.nations, old, new);
             rewrite_list(&mut meta.participants, old, new);
         }
+        PageData::Location(meta) => rewrite_list(&mut meta.groups, old, new),
+        PageData::Conflict(meta) => {
+            rewrite_list(&mut meta.groups, old, new);
+            rewrite_list(&mut meta.individuals, old, new);
+        }
     }
 }
 

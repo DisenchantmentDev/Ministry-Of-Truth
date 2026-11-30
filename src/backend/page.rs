@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::backend::buffers::TextBuf;
+use crate::backend::conflict::ConflictMeta;
 use crate::backend::error::{MotError, Result};
 use crate::backend::event::{EventMeta, EventType};
+use crate::backend::location::LocationMeta;
 use crate::backend::nation::{format_hex_color, parse_hex_color, NationMeta, Relation};
 use crate::backend::player::PlayerMeta;
 
@@ -17,6 +19,8 @@ pub enum PageKind {
     Nation,
     Player,
     Event,
+    Location,
+    Conflict,
 }
 
 impl PageKind {
@@ -26,6 +30,8 @@ impl PageKind {
             Self::Nation => "Nation",
             Self::Player => "Player",
             Self::Event => "Event",
+            Self::Location => "Location",
+            Self::Conflict => "Conflict",
         }
     }
 }
@@ -37,6 +43,8 @@ pub enum PageData {
     Nation(NationMeta),
     Player(PlayerMeta),
     Event(EventMeta),
+    Location(LocationMeta),
+    Conflict(ConflictMeta),
 }
 
 impl PageData {
@@ -46,6 +54,8 @@ impl PageData {
             Self::Nation(_) => PageKind::Nation,
             Self::Player(_) => PageKind::Player,
             Self::Event(_) => PageKind::Event,
+            Self::Location(_) => PageKind::Location,
+            Self::Conflict(_) => PageKind::Conflict,
         }
     }
 }
@@ -73,6 +83,14 @@ impl Frontmatter {
 
     pub(crate) fn event(title: String, event_type: EventType) -> Self {
         Self::new(title, PageData::Event(EventMeta::new(event_type)))
+    }
+
+    pub(crate) fn location(title: String) -> Self {
+        Self::new(title, PageData::Location(LocationMeta::default()))
+    }
+
+    pub(crate) fn conflict(title: String) -> Self {
+        Self::new(title, PageData::Conflict(ConflictMeta::default()))
     }
 
     fn new(title: String, data: PageData) -> Self {
@@ -108,12 +126,28 @@ impl Frontmatter {
         }
     }
 
+    pub(crate) fn conflict_mut(&mut self) -> Option<&mut ConflictMeta> {
+        match &mut self.data {
+            PageData::Conflict(meta) => Some(meta),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn location_mut(&mut self) -> Option<&mut LocationMeta> {
+        match &mut self.data {
+            PageData::Location(meta) => Some(meta),
+            _ => None,
+        }
+    }
+
     /// Trim text fields and drop blank list rows before writing.
     pub(crate) fn normalize(&mut self) {
         self.title = self.title.trim().to_owned();
         match &mut self.data {
             PageData::Note => {}
             PageData::Nation(meta) => {
+                drop_orphan_time(meta.founded, &mut meta.founded_time);
                 meta.location = meta.location.trim().to_owned();
                 trim_list(&mut meta.leaders);
                 meta.relations
@@ -123,15 +157,32 @@ impl Frontmatter {
                 }
             }
             PageData::Player(meta) => {
+                drop_orphan_time(meta.death, &mut meta.death_time);
                 meta.nation = trimmed_option(meta.nation.take());
                 meta.discord = trimmed_option(meta.discord.take());
             }
             PageData::Event(meta) => {
+                drop_orphan_time(meta.day, &mut meta.time);
                 meta.location = meta.location.trim().to_owned();
                 trim_list(&mut meta.nations);
                 trim_list(&mut meta.participants);
             }
+            PageData::Location(meta) => trim_list(&mut meta.groups),
+            PageData::Conflict(meta) => {
+                drop_orphan_time(meta.start, &mut meta.start_time);
+                drop_orphan_time(meta.end, &mut meta.end_time);
+                trim_list(&mut meta.groups);
+                trim_list(&mut meta.individuals);
+                meta.order_days();
+            }
         }
+    }
+}
+
+/// A time of day means nothing without a day, so clear it.
+fn drop_orphan_time(day: Option<i32>, time: &mut Option<u32>) {
+    if day.is_none() {
+        *time = None;
     }
 }
 
@@ -188,6 +239,8 @@ struct StoredFrontmatter {
     location: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     founded: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    founded_time: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     relations: Vec<Relation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,13 +252,29 @@ struct StoredFrontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     death: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    death_time: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     day: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_type: Option<EventType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     nations: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     participants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    individuals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_time: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_time: Option<u32>,
 }
 
 impl StoredFrontmatter {
@@ -217,15 +286,24 @@ impl StoredFrontmatter {
             leaders: Vec::new(),
             location: String::new(),
             founded: None,
+            founded_time: None,
             relations: Vec::new(),
             color: None,
             nation: None,
             discord: None,
             death: None,
+            death_time: None,
             day: None,
+            time: None,
             event_type: None,
             nations: Vec::new(),
             participants: Vec::new(),
+            groups: Vec::new(),
+            individuals: Vec::new(),
+            start: None,
+            start_time: None,
+            end: None,
+            end_time: None,
         };
         match &frontmatter.data {
             PageData::Note => {}
@@ -233,6 +311,7 @@ impl StoredFrontmatter {
                 stored.leaders.clone_from(&meta.leaders);
                 stored.location.clone_from(&meta.location);
                 stored.founded = meta.founded;
+                stored.founded_time = meta.founded_time;
                 stored.relations.clone_from(&meta.relations);
                 stored.color = meta.color.map(format_hex_color);
             }
@@ -240,13 +319,26 @@ impl StoredFrontmatter {
                 stored.nation.clone_from(&meta.nation);
                 stored.discord.clone_from(&meta.discord);
                 stored.death = meta.death;
+                stored.death_time = meta.death_time;
             }
             PageData::Event(meta) => {
                 stored.day = meta.day;
+                stored.time = meta.time;
                 stored.event_type = Some(meta.event_type);
                 stored.nations.clone_from(&meta.nations);
                 stored.participants.clone_from(&meta.participants);
                 stored.location.clone_from(&meta.location);
+            }
+            PageData::Location(meta) => {
+                stored.groups.clone_from(&meta.groups);
+            }
+            PageData::Conflict(meta) => {
+                stored.start = meta.start;
+                stored.start_time = meta.start_time;
+                stored.end = meta.end;
+                stored.end_time = meta.end_time;
+                stored.groups.clone_from(&meta.groups);
+                stored.individuals.clone_from(&meta.individuals);
             }
         }
         stored
@@ -259,6 +351,7 @@ impl StoredFrontmatter {
                 leaders: self.leaders,
                 location: self.location,
                 founded: self.founded,
+                founded_time: self.founded_time,
                 relations: self.relations,
                 color: self.color.as_deref().and_then(parse_hex_color),
             }),
@@ -266,13 +359,26 @@ impl StoredFrontmatter {
                 nation: self.nation,
                 discord: self.discord,
                 death: self.death,
+                death_time: self.death_time,
             }),
             PageKind::Event => PageData::Event(EventMeta {
                 day: self.day,
+                time: self.time,
                 event_type: self.event_type.unwrap_or_default(),
                 nations: self.nations,
                 participants: self.participants,
                 location: self.location,
+            }),
+            PageKind::Location => PageData::Location(LocationMeta {
+                groups: self.groups,
+            }),
+            PageKind::Conflict => PageData::Conflict(ConflictMeta {
+                start: self.start,
+                start_time: self.start_time,
+                end: self.end,
+                end_time: self.end_time,
+                groups: self.groups,
+                individuals: self.individuals,
             }),
         };
         Frontmatter {
@@ -345,6 +451,7 @@ mod tests {
             meta.leaders = vec!["Caesar".to_owned()];
             meta.location = "Italy".to_owned();
             meta.founded = Some(-10);
+            meta.founded_time = Some(15);
             meta.color = Some([200, 30, 30]);
             meta.relations = vec![Relation {
                 target: "Gaul".to_owned(),
@@ -359,6 +466,7 @@ mod tests {
             meta.nation = Some("Rome".to_owned());
             meta.discord = Some("caesar".to_owned());
             meta.death = Some(4);
+            meta.death_time = Some(125);
         }
         assert_round_trip(&player, "Notes.\n");
 
@@ -366,11 +474,51 @@ mod tests {
         {
             let meta = event.event_mut().expect("event");
             meta.day = Some(3);
+            meta.time = Some(60);
             meta.nations = vec!["Rome".to_owned()];
             meta.participants = vec!["Brutus".to_owned(), "Caesar".to_owned()];
             meta.location = "Senate".to_owned();
         }
         assert_round_trip(&event, "## Target\n");
+
+        let mut location = Frontmatter::location("Highlands".to_owned());
+        location.location_mut().expect("location").groups =
+            vec!["Rome".to_owned(), "Gaul".to_owned()];
+        assert_round_trip(&location, "Rugged.\n");
+
+        let mut conflict = Frontmatter::conflict("Cold war".to_owned());
+        {
+            let meta = conflict.conflict_mut().expect("conflict");
+            meta.start = Some(5);
+            meta.start_time = Some(0);
+            meta.end = Some(40);
+            meta.end_time = Some(90);
+            meta.groups = vec!["Rome".to_owned()];
+            meta.individuals = vec!["Brutus".to_owned()];
+        }
+        assert_round_trip(&conflict, "Tense.\n");
+    }
+
+    #[test]
+    fn old_files_without_times_still_load() {
+        let text = "---\nid: 00000000-0000-0000-0000-000000000001\nkind: event\ntitle: Ides\nday: 3\n---\nBody\n";
+        let (parsed, _) = parse_document(text).expect("parse");
+        match parsed.data {
+            super::PageData::Event(meta) => assert_eq!((meta.day, meta.time), (Some(3), None)),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalize_drops_a_time_without_a_day() {
+        let mut event = Frontmatter::event("Ides".to_owned(), EventType::Other);
+        {
+            let meta = event.event_mut().expect("event");
+            meta.day = None;
+            meta.time = Some(30);
+        }
+        event.normalize();
+        assert_eq!(event.event_mut().expect("event").time, None);
     }
 
     fn assert_round_trip(frontmatter: &Frontmatter, body: &str) {

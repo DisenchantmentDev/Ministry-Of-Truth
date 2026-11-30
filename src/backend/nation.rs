@@ -42,6 +42,8 @@ pub struct NationMeta {
     pub leaders: Vec<String>,
     pub location: String,
     pub founded: Option<i32>,
+    /// Minutes into the founding day's session. Only meaningful when `founded` is set.
+    pub founded_time: Option<u32>,
     pub relations: Vec<Relation>,
     /// Map tint chosen by the user. `None` falls back to [`derived_color`].
     pub color: Option<[u8; 3]>,
@@ -60,6 +62,7 @@ impl Default for NationMeta {
             leaders: Vec::new(),
             location: String::new(),
             founded: None,
+            founded_time: None,
             relations: Vec::new(),
             color: None,
         }

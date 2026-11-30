@@ -342,30 +342,33 @@ impl Application {
     }
 
     fn save_all_floating(&mut self) -> Result<()> {
-        let dirty: Vec<(Uuid, Frontmatter, String)> = self
+        let ids: Vec<Uuid> = self.session.floating.iter().map(|page| page.open.id).collect();
+        for id in ids {
+            self.save_floating(id)?;
+        }
+        Ok(())
+    }
+
+    fn save_floating(&mut self, id: Uuid) -> Result<()> {
+        let Some(page) = self
             .session
             .floating
             .iter()
-            .filter(|page| page.open.is_dirty())
-            .map(|page| {
-                (
-                    page.open.id,
-                    page.open.frontmatter.clone(),
-                    page.open.body.clone(),
-                )
-            })
-            .collect();
-        for (id, frontmatter, body) in dirty {
-            let saved = self.require_project()?.save_page(id, frontmatter, &body)?;
-            if let Some(page) = self
-                .session
-                .floating
-                .iter_mut()
-                .find(|page| page.open.id == id)
-            {
-                page.open
-                    .mark_saved(saved.frontmatter, saved.body, saved.path);
-            }
+            .find(|page| page.open.id == id && page.open.is_dirty())
+        else {
+            return Ok(());
+        };
+        let frontmatter = page.open.frontmatter.clone();
+        let body = page.open.body.clone();
+        let saved = self.require_project()?.save_page(id, frontmatter, &body)?;
+        if let Some(page) = self
+            .session
+            .floating
+            .iter_mut()
+            .find(|page| page.open.id == id)
+        {
+            page.open
+                .mark_saved(saved.frontmatter, saved.body, saved.path);
         }
         Ok(())
     }
@@ -556,23 +559,112 @@ impl Application {
         Ok(())
     }
 
+    /// Rename a page. The title is the page's name everywhere: the file on
+    /// disk, the tree, and (for a folder's index page) the folder itself.
     fn rename_page(&mut self, id: Uuid, title: String) -> Result<()> {
-        self.save_open()?;
-        if self.session.open.as_ref().is_some_and(|page| page.id == id) {
-            if let Some(open) = self.session.open.as_mut() {
-                open.frontmatter.title = title;
-            }
-            self.save_open()?;
-            self.session.status = "Renamed.".to_owned();
-            return Ok(());
+        let title = title.trim().to_owned();
+        let old_title = self
+            .project
+            .as_ref()
+            .and_then(|project| project.summary(id))
+            .map(|summary| summary.frontmatter.title.clone());
+        let result = self.apply_rename(id, &title);
+        if result.is_err() {
+            // A rejected title (empty, or used by another page) goes back to
+            // what is on disk, so it cannot block later saves.
+            self.revert_unsaved_title(id);
+            return result;
         }
-        let page = self.load_existing(id)?;
-        let mut frontmatter = page.frontmatter;
-        frontmatter.title = title;
-        let body = page.body.contents();
-        self.require_project()?.save_page(id, frontmatter, &body)?;
+        if old_title.as_deref() != Some(title.as_str()) {
+            self.reload_clean_pages();
+            self.sync_folder_name(id, &title)?;
+        }
         self.session.status = "Renamed.".to_owned();
         Ok(())
+    }
+
+    fn apply_rename(&mut self, id: Uuid, title: &str) -> Result<()> {
+        if self.session.open.as_ref().is_some_and(|page| page.id == id) {
+            if let Some(open) = self.session.open.as_mut() {
+                open.frontmatter.title = title.to_owned();
+            }
+            return self.save_open();
+        }
+        if let Some(page) = self
+            .session
+            .floating
+            .iter_mut()
+            .find(|page| page.open.id == id)
+        {
+            page.open.frontmatter.title = title.to_owned();
+            return self.save_floating(id);
+        }
+        self.save_open()?;
+        let page = self.load_existing(id)?;
+        let mut frontmatter = page.frontmatter;
+        frontmatter.title = title.to_owned();
+        let body = page.body.contents();
+        self.require_project()?.save_page(id, frontmatter, &body)?;
+        Ok(())
+    }
+
+    fn revert_unsaved_title(&mut self, id: Uuid) {
+        let open = self
+            .session
+            .open
+            .iter_mut()
+            .chain(self.session.floating.iter_mut().map(|page| &mut page.open));
+        for page in open.filter(|page| page.id == id) {
+            page.frontmatter.title = page.saved_frontmatter.title.clone();
+        }
+    }
+
+    /// Pages open without edits are re-read, so a rename that rewrote links in
+    /// other pages is not undone by a stale copy being saved later.
+    fn reload_clean_pages(&mut self) {
+        let clean: Vec<Uuid> = self
+            .session
+            .open
+            .iter()
+            .chain(self.session.floating.iter().map(|page| &page.open))
+            .filter(|page| !page.is_dirty())
+            .map(|page| page.id)
+            .collect();
+        for id in clean {
+            let Ok(page) = self.load_existing(id) else {
+                continue;
+            };
+            let fresh = OpenPage::from_page(page);
+            if let Some(open) = self.session.open.as_mut().filter(|open| open.id == id) {
+                *open = fresh.clone();
+            }
+            if let Some(floating) = self.session.floating.iter_mut().find(|page| page.open.id == id) {
+                floating.open = fresh;
+            }
+        }
+    }
+
+    /// A folder's index page is shown in the tree as the folder, so renaming
+    /// the page renames the folder to match. The project root keeps its name.
+    fn sync_folder_name(&mut self, id: Uuid, title: &str) -> Result<()> {
+        let Some(project) = self.project.as_ref() else {
+            return Ok(());
+        };
+        let Some(summary) = project.summary(id) else {
+            return Ok(());
+        };
+        let Some(dir) = summary.path.parent().filter(|_| {
+            summary.path.file_name().is_some_and(|name| name == "index.md")
+        }) else {
+            return Ok(());
+        };
+        if dir == project.root || dir.file_name().is_some_and(|name| name == title) {
+            return Ok(());
+        }
+        let relative = project.relative(dir);
+        self.rename_folder(relative, title.to_owned()).map_err(|err| {
+            MotError::new(format!("Page renamed, but its folder was not: {err}"))
+        })
     }
 
     fn rename_folder(&mut self, dir: PathBuf, name: String) -> Result<()> {
@@ -620,5 +712,110 @@ impl Application {
         self.require_project()?.delete_folder(&relative)?;
         self.session.status = "Deleted folder.".to_owned();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Application;
+    use crate::backend::TemplateKind;
+    use crate::frontend::UiAction;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    fn new_page(app: &mut Application, title: &str) -> Uuid {
+        app.dispatch(UiAction::SubmitCreatePage {
+            parent: PathBuf::new(),
+            template: TemplateKind::Note,
+            title: title.to_owned(),
+            linked_nation: None,
+        })
+        .expect("create page");
+        app.session.open.as_ref().expect("open page").id
+    }
+
+    fn rename_open(app: &mut Application, title: &str) -> crate::backend::Result<()> {
+        let open = app.session.open.as_mut().expect("open page");
+        open.frontmatter.title = title.to_owned();
+        let id = open.id;
+        app.dispatch(UiAction::SubmitRenamePage {
+            id,
+            title: title.to_owned(),
+        })
+    }
+
+    #[test]
+    fn renaming_the_open_page_renames_its_file() {
+        let dir = std::env::temp_dir().join(format!("mot-app-{}", Uuid::new_v4()));
+        let mut app = Application::default();
+        app.dispatch(UiAction::CreateProject {
+            folder: dir.clone(),
+            name: "Campaign".to_owned(),
+            date: String::new(),
+        })
+        .expect("project");
+
+        let rome = new_page(&mut app, "Rome");
+        assert!(dir.join("rome.md").is_file());
+        let other = new_page(&mut app, "Gaul");
+        app.session.open.as_mut().unwrap().body = "See [[Rome]].".to_owned();
+        app.dispatch(UiAction::OpenPage(rome)).expect("switch");
+
+        rename_open(&mut app, "  Roman Empire ").expect("rename");
+        assert!(dir.join("roman-empire.md").is_file());
+        assert!(!dir.join("rome.md").exists());
+        let open = app.session.open.as_ref().unwrap();
+        assert_eq!(open.frontmatter.title, "Roman Empire");
+        assert_eq!(open.path, dir.join("roman-empire.md"));
+        // Links in other pages follow the new name.
+        let linked = app.project.as_ref().unwrap().load_page(other).unwrap();
+        assert_eq!(linked.body.contents(), "See [[Roman Empire]].");
+
+        // A title another page already uses is refused and the field reverts.
+        app.dispatch(UiAction::OpenPage(other)).expect("switch");
+        assert!(rename_open(&mut app, "Roman Empire").is_err());
+        assert_eq!(app.session.open.as_ref().unwrap().frontmatter.title, "Gaul");
+        assert!(dir.join("gaul.md").is_file());
+        assert!(rename_open(&mut app, "   ").is_err());
+        assert_eq!(app.session.open.as_ref().unwrap().frontmatter.title, "Gaul");
+    }
+
+    #[test]
+    fn renaming_a_folder_page_renames_the_folder() {
+        let dir = std::env::temp_dir().join(format!("mot-app-{}", Uuid::new_v4()));
+        let mut app = Application::default();
+        app.dispatch(UiAction::CreateProject {
+            folder: dir.clone(),
+            name: "Campaign".to_owned(),
+            date: String::new(),
+        })
+        .expect("project");
+        app.dispatch(UiAction::SubmitCreateFolder {
+            parent: PathBuf::new(),
+            name: "Provinces".to_owned(),
+        })
+        .expect("folder");
+        assert!(dir.join("Provinces").join("index.md").is_file());
+
+        rename_open(&mut app, "Colonies").expect("rename");
+        assert!(dir.join("Colonies").join("index.md").is_file());
+        assert!(!dir.join("Provinces").exists());
+        let open = app.session.open.as_ref().unwrap();
+        assert_eq!(open.frontmatter.title, "Colonies");
+        assert_eq!(open.path, dir.join("Colonies").join("index.md"));
+
+        // The project's own index page keeps its folder.
+        let root = app
+            .project
+            .as_ref()
+            .unwrap()
+            .pages()
+            .iter()
+            .find(|page| page.path == dir.join("index.md"))
+            .map(|page| page.frontmatter.id)
+            .unwrap();
+        app.dispatch(UiAction::OpenPage(root)).expect("root");
+        rename_open(&mut app, "Renamed Campaign").expect("rename root");
+        assert!(dir.join("index.md").is_file());
     }
 }

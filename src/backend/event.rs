@@ -39,6 +39,8 @@ impl Default for EventType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventMeta {
     pub day: Option<i32>,
+    /// Minutes into the day's session. Only meaningful when `day` is set.
+    pub time: Option<u32>,
     pub event_type: EventType,
     pub nations: Vec<String>,
     pub participants: Vec<String>,
@@ -48,7 +50,8 @@ pub struct EventMeta {
 impl EventMeta {
     pub(crate) fn new(event_type: EventType) -> Self {
         Self {
-            day: Some(0),
+            day: Some(1),
+            time: None,
             event_type,
             nations: Vec::new(),
             participants: Vec::new(),

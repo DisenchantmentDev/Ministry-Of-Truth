@@ -50,7 +50,7 @@ fn card(ui: &mut egui::Ui, session: &mut Session, last_project: Option<&Path>) -
     );
     ui.add(
         egui::TextEdit::singleline(&mut session.new_date)
-            .hint_text("Day 0 date, YYYY-MM-DD (optional)")
+            .hint_text("Day 1 date, YYYY-MM-DD (optional)")
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(8, 6)),
     );

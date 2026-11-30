@@ -211,20 +211,53 @@ pub(crate) fn optional_link(
     }
 }
 
-pub(crate) fn optional_day(ui: &mut egui::Ui, label: &str, value: &mut Option<i32>) {
-    let mut enabled = value.is_some();
+/// An optional day, plus an optional time of day once a day is set.
+///
+/// `time` is minutes into the day's session: 0:00 is the start of the day and
+/// 1:00 is an hour in. Clearing the day clears the time.
+pub(crate) fn optional_day_time(
+    ui: &mut egui::Ui,
+    label: &str,
+    day: &mut Option<i32>,
+    time: &mut Option<u32>,
+) {
+    let mut has_day = day.is_some();
     ui.horizontal(|ui| {
-        if ui.checkbox(&mut enabled, label).changed() {
-            if enabled {
-                if value.is_none() {
-                    *value = Some(0);
+        if ui.checkbox(&mut has_day, label).changed() {
+            if has_day {
+                if day.is_none() {
+                    *day = Some(1);
                 }
             } else {
-                *value = None;
+                *day = None;
+                *time = None;
             }
         }
-        if let Some(day) = value.as_mut() {
-            ui.add(egui::DragValue::new(day));
+        let Some(day_value) = day.as_mut() else {
+            return;
+        };
+        ui.add(egui::DragValue::new(day_value));
+
+        let mut has_time = time.is_some();
+        if ui
+            .checkbox(&mut has_time, "at")
+            .on_hover_text("Time into the day's session (0:00 is the start of the day)")
+            .changed()
+        {
+            *time = has_time.then_some(0);
+        }
+        if let Some(minutes) = time.as_mut() {
+            let mut hours = *minutes / 60;
+            let mut mins = *minutes % 60;
+            let hours_changed = ui
+                .add(egui::DragValue::new(&mut hours).range(0..=9999).suffix("h"))
+                .changed();
+            let mins_changed = ui
+                .add(egui::DragValue::new(&mut mins).range(0..=59).suffix("m"))
+                .changed();
+            if hours_changed || mins_changed {
+                *minutes = hours * 60 + mins;
+            }
         }
     });
 }

@@ -8,10 +8,19 @@ use crate::frontend::{Dialog, UiAction};
 /// Icon edge length in points; matches the 32x32 assets so they stay pixel-sharp.
 const ICON_SIZE: f32 = 32.0;
 
+/// What clicking a button in the bar does.
+#[derive(Clone, Copy)]
+enum Target {
+    /// Start a new page from this template right away.
+    Template(TemplateKind),
+    /// Open a menu of the less common page types in [`TemplateKind::MISC`].
+    MiscMenu,
+}
+
 struct Entry {
     key: &'static str,
     bytes: &'static [u8],
-    template: TemplateKind,
+    target: Target,
     tooltip: &'static str,
 }
 
@@ -19,26 +28,26 @@ const ENTRIES: [Entry; 4] = [
     Entry {
         key: "player",
         bytes: include_bytes!("../../assets/playericon-32x32.png"),
-        template: TemplateKind::Player,
+        target: Target::Template(TemplateKind::Player),
         tooltip: "New player",
     },
     Entry {
         key: "nation",
         bytes: include_bytes!("../../assets/nationicon-32x32.png"),
-        template: TemplateKind::Nation,
+        target: Target::Template(TemplateKind::Nation),
         tooltip: "New nation / group",
     },
     Entry {
         key: "event",
         bytes: include_bytes!("../../assets/eventicon-32x32.png"),
-        template: TemplateKind::Event,
+        target: Target::Template(TemplateKind::Event),
         tooltip: "New event",
     },
     Entry {
         key: "add",
         bytes: include_bytes!("../../assets/addicon-32x32.png"),
-        template: TemplateKind::Note,
-        tooltip: "New blank note",
+        target: Target::MiscMenu,
+        tooltip: "Other page types",
     },
 ];
 
@@ -62,18 +71,44 @@ pub(crate) fn show(ui: &mut egui::Ui) -> UiAction {
             let response = ui
                 .add(egui::Button::image(image).frame(false))
                 .on_hover_text(entry.tooltip);
-            if response.clicked() {
-                action = UiAction::OpenDialog(Dialog::CreatePage {
-                    parent: PathBuf::new(),
-                    template: entry.template,
-                    title: String::new(),
-                    linked_nation: None,
-                });
+            match entry.target {
+                Target::Template(template) => {
+                    if response.clicked() {
+                        action = create_page(template);
+                    }
+                }
+                Target::MiscMenu => {
+                    if let Some(chosen) = misc_menu(&response) {
+                        action = create_page(chosen);
+                    }
+                }
             }
         }
     });
     ui.add_space(4.0);
     action
+}
+
+fn create_page(template: TemplateKind) -> UiAction {
+    UiAction::OpenDialog(Dialog::CreatePage {
+        parent: PathBuf::new(),
+        template,
+        title: String::new(),
+        linked_nation: None,
+    })
+}
+
+/// Menu under the "add" button listing [`TemplateKind::MISC`]. Returns the page type picked.
+fn misc_menu(button: &egui::Response) -> Option<TemplateKind> {
+    let mut chosen = None;
+    egui::Popup::menu(button).show(|ui| {
+        for template in TemplateKind::MISC {
+            if ui.button(template.label()).clicked() {
+                chosen = Some(template);
+            }
+        }
+    });
+    chosen
 }
 
 /// Icons are black on transparent; they are stored white so the tint can match the theme.

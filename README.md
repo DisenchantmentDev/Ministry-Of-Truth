@@ -14,7 +14,7 @@ Ministry of Truth stores each piece of information as a page. Pages hold structu
 
 ### Projects
 
-- A project is a folder. Creating a project writes a `project.json` file with the project name and an optional Day 0 date.
+- A project is a folder. Creating a project writes a `project.json` file with the project name and an optional Day 1 date.
 - Pages are plain Markdown files with a YAML header. The app reads and writes these files directly, so a project can be copied, backed up, or put under version control.
 - The project tree on the left shows folders and pages. Folders and pages can be created, renamed, and deleted.
 
@@ -56,10 +56,13 @@ A nation also has a **Map color**. If none is set, the app picks a stable color 
 
 ### Timeline
 
-- The timeline lists events, nation foundings on or after Day 0, and recorded player deaths.
-- Entries are grouped by day. If a Day 0 date is set, each day shows its calendar date.
+- The timeline is drawn as a vertical axis. It shows events, nation foundings, conflict starts and ends, and recorded player deaths. Each entry is a labeled card you can click to open its page.
+- Entries are grouped under a heading for each day. If a Day 1 date is set, each day shows its calendar date. Stretches of days with nothing in them collapse into an "N days later" break.
+- Every day field (event day, founded day, death day, conflict start and end) can also have a time. Time is measured from the start of the day's session: 0:00 is the start, 1:00 is an hour in. Tick **at** next to the day to set it.
+- Within a day, entries are sorted by time. Entries with no time come first.
+- A conflict is drawn as a colored bar beside the axis, running from its start to its end. Overlapping conflicts get separate columns. A conflict with no end day fades out at the bottom to show it is ongoing. Hover a bar for its range and click it to open the page.
 - Events without a day appear at the end under "Undated".
-- Nations founded before Day 0 are left off the timeline.
+- Days start at 1. Any day of 0 or less, such as a nation founded before the event, goes into one "Pre event" block at the top. Only whether the day is 0 or less matters, not the number, so entries in that block are sorted by time of day only.
 
 ### Maps and borders
 

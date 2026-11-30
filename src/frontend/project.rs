@@ -2,6 +2,7 @@ use crate::app::Application;
 use crate::frontend::dialogs;
 use crate::frontend::editor;
 use crate::frontend::map_view;
+use crate::frontend::new_page_bar;
 use crate::frontend::floating;
 use crate::frontend::session::{MainView, Session};
 use crate::frontend::timeline_view;
@@ -18,6 +19,11 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut Application) -> Vec<UiAction> {
             .resizable(true)
             .default_size(240.0)
             .show(ui, |ui| {
+                egui::Panel::bottom("new_page_bar")
+                    .show_separator_line(true)
+                    .show_inside(ui, |ui| {
+                        actions.push(new_page_bar::show(ui));
+                    });
                 let active_map = app.session.map.as_ref().map(|map| map.slug.as_str());
                 actions.push(tree::show(ui, project, open_id, app.main_view, active_map));
             });

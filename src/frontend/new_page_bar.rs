@@ -1,0 +1,99 @@
+use std::path::PathBuf;
+
+use egui::{ColorImage, Context, Id, TextureHandle, TextureOptions, Vec2};
+
+use crate::backend::TemplateKind;
+use crate::frontend::{Dialog, UiAction};
+
+/// Icon edge length in points; matches the 32x32 assets so they stay pixel-sharp.
+const ICON_SIZE: f32 = 32.0;
+
+struct Entry {
+    key: &'static str,
+    bytes: &'static [u8],
+    template: TemplateKind,
+    tooltip: &'static str,
+}
+
+const ENTRIES: [Entry; 4] = [
+    Entry {
+        key: "player",
+        bytes: include_bytes!("../../assets/playericon-32x32.png"),
+        template: TemplateKind::Player,
+        tooltip: "New player",
+    },
+    Entry {
+        key: "nation",
+        bytes: include_bytes!("../../assets/nationicon-32x32.png"),
+        template: TemplateKind::Nation,
+        tooltip: "New nation / group",
+    },
+    Entry {
+        key: "event",
+        bytes: include_bytes!("../../assets/eventicon-32x32.png"),
+        template: TemplateKind::Event,
+        tooltip: "New event",
+    },
+    Entry {
+        key: "add",
+        bytes: include_bytes!("../../assets/addicon-32x32.png"),
+        template: TemplateKind::Note,
+        tooltip: "New blank note",
+    },
+];
+
+/// Row of icon buttons that start a new page from each template.
+pub(crate) fn show(ui: &mut egui::Ui) -> UiAction {
+    let mut action = UiAction::None;
+    let tint = ui.visuals().text_color();
+    ui.add_space(4.0);
+    let style = ui.style();
+    let button_width = ICON_SIZE + 2.0 * style.spacing.button_padding.x;
+    let gaps = (ENTRIES.len() - 1) as f32;
+    let row_width = button_width * ENTRIES.len() as f32 + style.spacing.item_spacing.x * gaps;
+    let margin = ((ui.available_width() - row_width) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(margin);
+        for entry in &ENTRIES {
+            let Some(texture) = icon(ui.ctx(), entry) else {
+                continue;
+            };
+            let image = egui::Image::new((texture.id(), Vec2::splat(ICON_SIZE))).tint(tint);
+            let response = ui
+                .add(egui::Button::image(image).frame(false))
+                .on_hover_text(entry.tooltip);
+            if response.clicked() {
+                action = UiAction::OpenDialog(Dialog::CreatePage {
+                    parent: PathBuf::new(),
+                    template: entry.template,
+                    title: String::new(),
+                    linked_nation: None,
+                });
+            }
+        }
+    });
+    ui.add_space(4.0);
+    action
+}
+
+/// Icons are black on transparent; they are stored white so the tint can match the theme.
+fn icon(ctx: &Context, entry: &Entry) -> Option<TextureHandle> {
+    let id = Id::new(("new_page_icon", entry.key));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+        return Some(texture);
+    }
+    let decoded = image::load_from_memory(entry.bytes).ok()?.to_rgba8();
+    let size = [decoded.width() as usize, decoded.height() as usize];
+    let mut pixels = decoded.into_raw();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[..3].fill(255);
+    }
+    let color_image = ColorImage::from_rgba_unmultiplied(size, &pixels);
+    let texture = ctx.load_texture(
+        format!("new_page_icon_{}", entry.key),
+        color_image,
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    Some(texture)
+}

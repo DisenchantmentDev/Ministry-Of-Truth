@@ -10,6 +10,7 @@ mod live_markdown;
 mod map_overlay;
 mod map_state;
 mod map_view;
+mod new_page_bar;
 mod preview;
 mod project;
 mod session;

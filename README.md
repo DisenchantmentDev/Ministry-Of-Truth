@@ -17,7 +17,6 @@ Ministry of Truth stores each piece of information as a page. Pages hold structu
 - A project is a folder. Creating a project writes a `project.json` file with the project name and an optional Day 0 date.
 - Pages are plain Markdown files with a YAML header. The app reads and writes these files directly, so a project can be copied, backed up, or put under version control.
 - The project tree on the left shows folders and pages. Folders and pages can be created, renamed, and deleted.
-- The app warns about pages that share a title.
 
 ### Page types
 
@@ -101,15 +100,15 @@ A new project has this structure:
 my-project/
 ├── project.json
 ├── index.md
-├── Nations/
+├── nations/
 │   └── index.md
-├── Players/
+├── players/
 │   └── index.md
-└── Events/
+└── events/
     └── index.md
 ```
 
-Nation, player, and event pages are filed in `Nations/`, `Players/`, and `Events/`. Notes are filed in the folder selected in the tree.
+Nation, player, and event pages are filed in `nations/`, `players/`, and `events/`. Notes are filed in the folder selected in the tree.
 
 ## Building and running
 

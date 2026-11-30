@@ -1,14 +1,18 @@
 use std::path::Path;
 
 use crate::backend::parse_start_date;
+use crate::frontend::UiAction;
 use crate::frontend::files::pick_folder;
 use crate::frontend::session::Session;
-use crate::frontend::UiAction;
 
 const CARD_WIDTH: f32 = 380.0;
 const FIELD_HEIGHT: f32 = 32.0;
 
-pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session, last_project: Option<&Path>) -> UiAction {
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    last_project: Option<&Path>,
+) -> UiAction {
     let mut action = UiAction::None;
     egui::CentralPanel::default().show(ui, |ui| {
         let center = ui.max_rect().center();
@@ -54,6 +58,16 @@ fn card(ui: &mut egui::Ui, session: &mut Session, last_project: Option<&Path>) -
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(8, 6)),
     );
+    ui.add(
+        egui::TextEdit::singleline(&mut session.new_author)
+            .hint_text("Your name")
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(8, 6)),
+    );
+    ui.horizontal(|ui| {
+        ui.label("Color");
+        ui.color_edit_button_srgb(&mut session.new_author_color);
+    });
     ui.add_space(4.0);
     if wide_button(ui, "Create project").clicked() {
         action = create_action(session);
@@ -101,6 +115,10 @@ fn create_action(session: &mut Session) -> UiAction {
         session.status = err.to_string();
         return UiAction::None;
     }
+    if session.new_author.trim().is_empty() {
+        session.status = "Enter your name.".to_owned();
+        return UiAction::None;
+    }
     let Some(folder) = pick_folder() else {
         session.status = "No folder selected.".to_owned();
         return UiAction::None;
@@ -109,6 +127,8 @@ fn create_action(session: &mut Session) -> UiAction {
         folder,
         name: session.new_name.clone(),
         date: session.new_date.clone(),
+        author_name: session.new_author.clone(),
+        author_color: session.new_author_color,
     }
 }
 

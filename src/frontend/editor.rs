@@ -4,12 +4,10 @@ use egui_commonmark::CommonMarkCache;
 
 use uuid::Uuid;
 
-use crate::backend::{
-    format_claim_area, PageData, PageKind, Project, TemplateKind, EVENTS_DIR,
-};
+use crate::backend::{EVENTS_DIR, PageData, PageKind, Project, TemplateKind, format_claim_area};
 use crate::frontend::fields;
-use crate::frontend::layout::{centered_column, CONTENT_WIDTH};
-use crate::frontend::live_markdown::{self, LiveMarkdownState};
+use crate::frontend::layout::{CONTENT_WIDTH, centered_column};
+use crate::frontend::live_markdown::{self, BlamePaint, LiveMarkdownState};
 use crate::frontend::preview;
 use crate::frontend::session::{EditMode, NationTab, OpenPage};
 use crate::frontend::{Dialog, UiAction};
@@ -25,13 +23,23 @@ pub(crate) fn show(
     nation_tab: &mut NationTab,
     cache: &mut CommonMarkCache,
     live_markdown: &mut LiveMarkdownState,
+    show_blame: bool,
 ) -> UiAction {
     egui::ScrollArea::vertical()
         .id_salt("page_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             centered_column(ui, CONTENT_WIDTH, |ui| {
-                page_contents(ui, project, open, mode, nation_tab, cache, live_markdown)
+                page_contents(
+                    ui,
+                    project,
+                    open,
+                    mode,
+                    nation_tab,
+                    cache,
+                    live_markdown,
+                    show_blame,
+                )
             })
         })
         .inner
@@ -45,8 +53,13 @@ fn page_contents(
     nation_tab: &mut NationTab,
     cache: &mut CommonMarkCache,
     live_markdown: &mut LiveMarkdownState,
+    show_blame: bool,
 ) -> UiAction {
-    ui.label(egui::RichText::new(open.frontmatter.kind().label().to_uppercase()).small().weak());
+    ui.label(
+        egui::RichText::new(open.frontmatter.kind().label().to_uppercase())
+            .small()
+            .weak(),
+    );
     let title = ui.add(
         egui::TextEdit::singleline(&mut open.frontmatter.title)
             .font(egui::TextStyle::Heading)
@@ -82,10 +95,22 @@ fn page_contents(
     if open.frontmatter.kind() == PageKind::Nation {
         action = merge(
             action,
-            nation_body(ui, project, open, mode, nation_tab, cache, live_markdown),
+            nation_body(
+                ui,
+                project,
+                open,
+                mode,
+                nation_tab,
+                cache,
+                live_markdown,
+                show_blame,
+            ),
         );
     } else {
-        action = merge(action, notes(ui, project, open, mode, cache, live_markdown));
+        action = merge(
+            action,
+            notes(ui, project, open, mode, cache, live_markdown, show_blame),
+        );
     }
     action
 }
@@ -133,15 +158,14 @@ fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction
                 project,
                 &[PageKind::Nation],
             );
-            let participants =
-                fields::string_list(
-                    ui,
-                    "participants",
-                    "Participants",
-                    &mut meta.participants,
-                    project,
-                    &[PageKind::Player, PageKind::Nation],
-                );
+            let participants = fields::string_list(
+                ui,
+                "participants",
+                "Participants",
+                &mut meta.participants,
+                project,
+                &[PageKind::Player, PageKind::Nation],
+            );
             merge(nations, participants)
         }
         PageData::Conflict(meta) => {
@@ -187,6 +211,7 @@ fn nation_body(
     nation_tab: &mut NationTab,
     cache: &mut CommonMarkCache,
     live_markdown: &mut LiveMarkdownState,
+    show_blame: bool,
 ) -> UiAction {
     ui.horizontal(|ui| {
         if ui
@@ -215,7 +240,7 @@ fn nation_body(
         }
     });
     match *nation_tab {
-        NationTab::Notes => notes(ui, project, open, mode, cache, live_markdown),
+        NationTab::Notes => notes(ui, project, open, mode, cache, live_markdown, show_blame),
         NationTab::Events => nation_events(ui, project, &open.frontmatter.title),
         NationTab::Relations => nation_relations(ui, project, open),
         NationTab::Map => nation_maps(ui, project, open.frontmatter.id),
@@ -234,7 +259,11 @@ fn nation_maps(ui: &mut egui::Ui, project: &Project, nation: Uuid) -> UiAction {
     }
     for map in project.maps() {
         ui.horizontal(|ui| {
-            if ui.button(&map.meta.name).on_hover_text("Open map").clicked() {
+            if ui
+                .button(&map.meta.name)
+                .on_hover_text("Open map")
+                .clicked()
+            {
                 action = UiAction::ShowMap(map.slug.clone());
             }
             match map.block_area.get(&nation) {
@@ -287,6 +316,7 @@ fn notes(
     mode: &mut EditMode,
     cache: &mut CommonMarkCache,
     live_markdown: &mut LiveMarkdownState,
+    show_blame: bool,
 ) -> UiAction {
     mode_bar(ui, mode);
     let parent = parent_dir(project, &open.path);
@@ -298,7 +328,12 @@ fn notes(
         EditMode::Preview => preview::show(ui, project, cache, &parent, &open.body),
         EditMode::Split => split_view(ui, project, cache, &parent, &mut open.body),
         EditMode::Live => {
-            live_markdown::show(ui, project, &parent, &mut open.body, live_markdown)
+            let blame = show_blame.then_some(BlamePaint {
+                saved_body: open.saved_body.as_str(),
+                spans: open.blame.as_slice(),
+                local: project.meta.author.as_ref(),
+            });
+            live_markdown::show(ui, project, &parent, &mut open.body, live_markdown, blame)
         }
     }
 }
@@ -369,16 +404,17 @@ fn merge(current: UiAction, next: UiAction) -> UiAction {
 mod tests {
     use super::show;
     use crate::backend::{Frontmatter, Project};
-    use crate::frontend::session::{EditMode, NationTab, OpenPage};
-    use crate::frontend::live_markdown::LiveMarkdownState;
     use crate::frontend::UiAction;
+    use crate::frontend::live_markdown::LiveMarkdownState;
+    use crate::frontend::session::{EditMode, NationTab, OpenPage};
     use egui_commonmark::CommonMarkCache;
     use uuid::Uuid;
 
     #[test]
     fn title_is_submitted_when_editing_ends_and_dropped_on_escape() {
         let dir = std::env::temp_dir().join(format!("mot-editor-{}", Uuid::new_v4()));
-        let mut project = Project::create(&dir, "Campaign", None).expect("project");
+        let mut project = Project::create(&dir, "Campaign", None, crate::backend::test_author())
+            .expect("project");
         let id = project
             .create_page(&dir, Frontmatter::note("Rome".to_owned()), "")
             .expect("page");
@@ -397,7 +433,9 @@ mod tests {
             };
             let mut action = UiAction::None;
             let _ = ctx.run_ui(input, |ui| {
-                action = show(ui, &project, open, &mut mode, &mut tab, &mut cache, &mut live);
+                action = show(
+                    ui, &project, open, &mut mode, &mut tab, &mut cache, &mut live, false,
+                );
             });
             action
         };
@@ -417,7 +455,13 @@ mod tests {
         let start_editing = |frame: &mut dyn FnMut(&mut OpenPage, Vec<egui::Event>) -> UiAction,
                              open: &mut OpenPage| {
             frame(open, vec![]);
-            frame(open, vec![egui::Event::PointerMoved(egui::pos2(100.0, 22.0)), click(true)]);
+            frame(
+                open,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(100.0, 22.0)),
+                    click(true),
+                ],
+            );
             frame(open, vec![click(false)]);
             frame(open, vec![egui::Event::Text("x".to_owned())]);
         };

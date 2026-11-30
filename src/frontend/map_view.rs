@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn map_view_draws_paints_and_undoes() {
         let dir = std::env::temp_dir().join(format!("mot-view-{}", Uuid::new_v4()));
-        let mut project = Project::create(&dir, "Campaign", None).expect("project");
+        let mut project = Project::create(&dir, "Campaign", None, crate::backend::test_author()).expect("project");
         let nation = project
             .create_page(&dir.join("Nations"), Frontmatter::nation("Rome".to_owned()), "")
             .expect("nation");

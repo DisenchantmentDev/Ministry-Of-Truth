@@ -38,6 +38,10 @@ pub enum Dialog {
         slug: String,
         name: String,
     },
+    SetAuthor {
+        name: String,
+        color: [u8; 3],
+    },
 }
 
 /// Fields of the "Import map" dialog. Numbers stay as text until submitted.
@@ -90,6 +94,8 @@ pub enum UiAction {
         folder: PathBuf,
         name: String,
         date: String,
+        author_name: String,
+        author_color: [u8; 3],
     },
     SubmitCreatePage {
         parent: PathBuf,
@@ -114,4 +120,27 @@ pub enum UiAction {
     SubmitImportMap(ImportMapForm),
     SubmitDeleteMap(String),
     OpenDialog(Dialog),
+    ToggleAggregation,
+    SetBlameHighlight(bool),
+    SetBlameKey(bool),
+    SubmitAuthor {
+        name: String,
+        color: [u8; 3],
+    },
+    AddAggregationSource(PathBuf),
+    RemoveAggregationSource(PathBuf),
+    /// Open an imported page in the line picker.
+    PreviewExternal {
+        source_root: PathBuf,
+        page_id: Uuid,
+    },
+    ImportExternalPage {
+        source_root: PathBuf,
+        page_id: Uuid,
+    },
+    AppendImportedLines {
+        source_root: PathBuf,
+        page_id: Uuid,
+        lines: Vec<usize>,
+    },
 }

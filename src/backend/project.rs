@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use uuid::Uuid;
 
+use crate::backend::blame::{Author, BlameFile, append_body, compress, reblame, split_lines};
 use crate::backend::buffers::TextBuf;
 use crate::backend::error::{MotError, Result};
 use crate::backend::links::{resolve_link, rewrite_title_fields, rewrite_wiki_links};
 use crate::backend::map::{
-    read_claims, read_meta, write_claims, write_meta, ClaimLayer, MapDoc, MapMeta, MapSummary,
-    MAP_SCHEMA,
+    ClaimLayer, MAP_SCHEMA, MapDoc, MapMeta, MapSummary, read_claims, read_meta, write_claims,
+    write_meta,
 };
 use crate::backend::page::{Frontmatter, Page, PageData};
 
@@ -41,6 +42,9 @@ pub struct ProjectMeta {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_date: Option<NaiveDate>,
+    /// Who created this project. Absent on projects made before authors existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
 }
 
 /// Frontmatter and path for one page. The body stays on disk until opened.
@@ -48,6 +52,9 @@ pub struct ProjectMeta {
 pub struct PageSummary {
     pub path: PathBuf,
     pub frontmatter: Frontmatter,
+    /// Title, structured fields, and body. The page id is left out, so two
+    /// projects can hold the same page under different ids.
+    content: u64,
 }
 
 /// A page after it has been written, including any title-rewrite edits.
@@ -56,6 +63,7 @@ pub struct SavedPage {
     pub path: PathBuf,
     pub frontmatter: Frontmatter,
     pub body: String,
+    pub blame: Vec<crate::backend::BlameSpan>,
 }
 
 /// A nation page as seen by the map editor.
@@ -66,6 +74,17 @@ pub struct NationInfo {
     pub color: [u8; 3],
 }
 
+/// How an imported page compares with the base project at the same relative path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AggregateStatus {
+    /// The base project has no page at that path.
+    Missing,
+    /// Title, structured fields, and body match.
+    Same,
+    /// The path exists in both, and the page content does not match.
+    Different,
+}
+
 /// An open project folder.
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -74,10 +93,16 @@ pub struct Project {
     pages: Vec<PageSummary>,
     maps: Vec<MapSummary>,
     pub warnings: Vec<String>,
+    pub blame: BlameFile,
 }
 
 impl Project {
-    pub(crate) fn create(root: &Path, name: &str, start_date: Option<NaiveDate>) -> Result<Self> {
+    pub(crate) fn create(
+        root: &Path,
+        name: &str,
+        start_date: Option<NaiveDate>,
+        author: Author,
+    ) -> Result<Self> {
         let name = name.trim();
         if name.is_empty() {
             return Err(MotError::new("project name cannot be empty"));
@@ -91,6 +116,7 @@ impl Project {
             schema: SCHEMA,
             name: name.to_owned(),
             start_date,
+            author: Some(author),
         };
         fs::write(&project_file, serde_json::to_vec_pretty(&meta)?)?;
         write_scaffold(root, name)?;
@@ -112,9 +138,19 @@ impl Project {
             pages: Vec::new(),
             maps: Vec::new(),
             warnings: Vec::new(),
+            blame: BlameFile::default(),
         };
         project.rescan()?;
+        match BlameFile::load(&project.root) {
+            Ok(blame) => project.blame = blame,
+            Err(err) => project.warnings.push(format!("blame.json: {err}")),
+        }
         Ok(project)
+    }
+
+    pub(crate) fn set_author(&mut self, author: Author) -> Result<()> {
+        self.meta.author = Some(author);
+        self.save_meta()
     }
 
     pub(crate) fn save_meta(&self) -> Result<()> {
@@ -225,7 +261,12 @@ impl Project {
         })
     }
 
-    pub(crate) fn save_map(&mut self, slug: &str, meta: &MapMeta, claims: &ClaimLayer) -> Result<()> {
+    pub(crate) fn save_map(
+        &mut self,
+        slug: &str,
+        meta: &MapMeta,
+        claims: &ClaimLayer,
+    ) -> Result<()> {
         meta.validate()?;
         let dir = self.map_dir(slug)?;
         write_meta(&dir, meta)?;
@@ -271,9 +312,7 @@ impl Project {
     }
 
     pub(crate) fn relative(&self, path: &Path) -> PathBuf {
-        path.strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_path_buf()
+        path.strip_prefix(&self.root).unwrap_or(path).to_path_buf()
     }
 
     pub(crate) fn load_page(&self, id: Uuid) -> Result<Page> {
@@ -318,16 +357,26 @@ impl Project {
             rewrite_title_fields(&mut frontmatter, &old_title, &new_title);
             self.rewrite_other_pages(id, &old_title, &new_title)?;
         }
+        let old_body = Page::load(&old_path)?.body.contents();
+        let blame = reblame(
+            &old_body,
+            self.blame.spans(id),
+            &body,
+            self.meta.author.as_ref(),
+        );
         let path = self.destination_path(&old_path, &frontmatter.title);
         write_page(&path, &frontmatter, &body)?;
         if path != old_path {
             fs::remove_file(&old_path)?;
         }
+        self.blame.set(id, blame.clone());
+        self.blame.save(&self.root)?;
         self.rescan()?;
         Ok(SavedPage {
             path,
             frontmatter,
             body,
+            blame,
         })
     }
 
@@ -356,7 +405,11 @@ impl Project {
         let dir = self.root.join(name);
         if !dir.exists() {
             fs::create_dir_all(&dir)?;
-            write_page(&dir.join("index.md"), &Frontmatter::note(section_title(name)), "")?;
+            write_page(
+                &dir.join("index.md"),
+                &Frontmatter::note(section_title(name)),
+                "",
+            )?;
             self.rescan()?;
         }
         Ok(dir)
@@ -388,6 +441,8 @@ impl Project {
             .path
             .clone();
         fs::remove_file(path)?;
+        self.blame.remove(id);
+        self.blame.save(&self.root)?;
         self.rescan()?;
         Ok(())
     }
@@ -400,9 +455,166 @@ impl Project {
         if absolute == self.root {
             return Err(MotError::new("cannot delete the project root"));
         }
+        let ids: Vec<Uuid> = self
+            .pages
+            .iter()
+            .filter(|page| self.relative(&page.path).starts_with(relative))
+            .map(|page| page.frontmatter.id)
+            .collect();
         fs::remove_dir_all(absolute)?;
+        for id in ids {
+            self.blame.remove(id);
+        }
+        self.blame.save(&self.root)?;
         self.rescan()?;
         Ok(())
+    }
+
+    /// The page whose file sits at `relative`, compared component by component.
+    pub(crate) fn page_by_relative(&self, relative: &Path) -> Option<&PageSummary> {
+        self.pages.iter().find(|page| {
+            self.relative(&page.path)
+                .components()
+                .eq(relative.components())
+        })
+    }
+
+    pub(crate) fn has_relative(&self, relative: &Path) -> bool {
+        self.page_by_relative(relative).is_some()
+    }
+
+    /// Whether `source`'s page at `relative` is missing, identical, or different.
+    ///
+    /// Identical means the title, structured fields, and body match. Page ids
+    /// are allowed to differ.
+    pub(crate) fn aggregate_status(&self, source: &Project, relative: &Path) -> AggregateStatus {
+        let Some(ours) = self.page_by_relative(relative) else {
+            return AggregateStatus::Missing;
+        };
+        let Some(theirs) = source.page_by_relative(relative) else {
+            return AggregateStatus::Missing;
+        };
+        if ours.content == theirs.content {
+            AggregateStatus::Same
+        } else {
+            AggregateStatus::Different
+        }
+    }
+
+    /// Copy a page from `source` onto the same relative path.
+    ///
+    /// A page id that this project already uses is replaced. A title that
+    /// another page already uses gets the source author's name appended.
+    pub(crate) fn import_page(&mut self, source: &Project, page_id: Uuid) -> Result<Uuid> {
+        let summary = source
+            .summary(page_id)
+            .ok_or_else(|| MotError::new("page is not in the imported project"))?;
+        let relative = source.relative(&summary.path);
+        if !is_safe_relative(&relative) {
+            return Err(MotError::new("page path is outside the project"));
+        }
+        if self.page_by_relative(&relative).is_some() {
+            return Err(MotError::new("a page at that path already exists"));
+        }
+        let page = Page::load(&summary.path)?;
+        let mut frontmatter = page.frontmatter.clone();
+        if self.contains(frontmatter.id) {
+            frontmatter.id = Uuid::new_v4();
+        }
+        if self.title_taken(&frontmatter.title, None) {
+            let author = source
+                .meta
+                .author
+                .as_ref()
+                .map(|author| author.name.as_str())
+                .unwrap_or("imported");
+            frontmatter.title = self.unique_import_title(&frontmatter.title, author);
+        }
+        let destination = self.root.join(&relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = page.body.contents();
+        write_page(&destination, &frontmatter, &body)?;
+        let spans = source.blame.spans_for_import(
+            page_id,
+            split_lines(&body).len(),
+            source.meta.author.as_ref(),
+        );
+        self.blame.set(frontmatter.id, spans);
+        self.blame.save(&self.root)?;
+        self.rescan()?;
+        Ok(frontmatter.id)
+    }
+
+    /// Append the chosen source lines to the base page at the same relative path.
+    ///
+    /// Existing lines keep their authors. The appended lines keep the source
+    /// page's blame, or the source author when that page has none.
+    pub(crate) fn append_imported_lines(
+        &mut self,
+        source: &Project,
+        page_id: Uuid,
+        indexes: &[usize],
+    ) -> Result<Uuid> {
+        let summary = source
+            .summary(page_id)
+            .ok_or_else(|| MotError::new("page is not in the imported project"))?;
+        let relative = source.relative(&summary.path);
+        let base = self
+            .page_by_relative(&relative)
+            .ok_or_else(|| MotError::new("base project has no page at that path"))?;
+        let base_id = base.frontmatter.id;
+        let base_path = base.path.clone();
+        let source_page = Page::load(&summary.path)?;
+        let source_lines = split_lines(&source_page.body.contents());
+        let mut indexes: Vec<usize> = indexes
+            .iter()
+            .copied()
+            .filter(|index| *index < source_lines.len())
+            .collect();
+        indexes.sort_unstable();
+        indexes.dedup();
+        if indexes.is_empty() {
+            return Err(MotError::new("select a line to append"));
+        }
+        let picked: Vec<String> = indexes
+            .iter()
+            .map(|index| source_lines[*index].clone())
+            .collect();
+        let picked_authors = source.blame.authors_for_lines(
+            page_id,
+            &indexes,
+            source_lines.len(),
+            source.meta.author.as_ref(),
+        );
+        let base_page = Page::load(&base_path)?;
+        let old_body = base_page.body.contents();
+        let (new_body, start) = append_body(&old_body, &picked);
+        write_page(&base_path, &base_page.frontmatter, &new_body)?;
+        let mut authors = self.blame.expand(base_id, split_lines(&old_body).len());
+        while authors.len() < start {
+            authors.push(None);
+        }
+        authors.extend(picked_authors);
+        self.blame.set(base_id, compress(&authors));
+        self.blame.save(&self.root)?;
+        self.rescan()?;
+        Ok(base_id)
+    }
+
+    fn unique_import_title(&self, title: &str, author: &str) -> String {
+        let candidate = format!("{title} ({author})");
+        if !self.title_taken(&candidate, None) {
+            return candidate;
+        }
+        for suffix in 2..10_000 {
+            let next = format!("{candidate} {suffix}");
+            if !self.title_taken(&next, None) {
+                return next;
+            }
+        }
+        format!("{candidate} {}", Uuid::new_v4())
     }
 
     pub(crate) fn rename_folder(&mut self, relative: &Path, name: &str) -> Result<()> {
@@ -429,10 +641,7 @@ impl Project {
     }
 
     fn destination_path(&self, current: &Path, title: &str) -> PathBuf {
-        if current
-            .file_name()
-            .is_some_and(|name| name == "index.md")
-        {
+        if current.file_name().is_some_and(|name| name == "index.md") {
             return current.to_path_buf();
         }
         let parent = current.parent().unwrap_or(self.root.as_path());
@@ -453,6 +662,13 @@ impl Project {
     }
 }
 
+fn is_safe_relative(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
 fn rewrite_file(path: &Path, old: &str, new: &str) -> Result<()> {
     let page = Page::load(path)?;
     let original = page.body.contents();
@@ -465,6 +681,15 @@ fn rewrite_file(path: &Path, old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
+fn content_stamp(frontmatter: &Frontmatter, body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    frontmatter.title.hash(&mut hasher);
+    format!("{:?}", frontmatter.data).hash(&mut hasher);
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn write_page(path: &Path, frontmatter: &Frontmatter, body: &str) -> Result<()> {
     Page {
         path: path.to_path_buf(),
@@ -475,7 +700,11 @@ fn write_page(path: &Path, frontmatter: &Frontmatter, body: &str) -> Result<()> 
 }
 
 fn write_scaffold(root: &Path, name: &str) -> Result<()> {
-    write_page(&root.join("index.md"), &Frontmatter::note(name.to_owned()), "")?;
+    write_page(
+        &root.join("index.md"),
+        &Frontmatter::note(name.to_owned()),
+        "",
+    )?;
     write_page(
         &root.join(NATIONS_DIR).join("index.md"),
         &Frontmatter::note("Nations".to_owned()),
@@ -508,6 +737,7 @@ fn walk(dir: &Path, pages: &mut Vec<PageSummary>, warnings: &mut Vec<String>) ->
         } else if path.extension().is_some_and(|ext| ext == "md") {
             match Page::load(&path) {
                 Ok(page) => pages.push(PageSummary {
+                    content: content_stamp(&page.frontmatter, &page.body.contents()),
                     path,
                     frontmatter: page.frontmatter,
                 }),
@@ -531,7 +761,11 @@ fn scan_maps(maps_root: &Path, warnings: &mut Vec<String>) -> Vec<MapSummary> {
     dirs.sort();
     let mut maps = Vec::new();
     for dir in dirs {
-        let Some(slug) = dir.file_name().and_then(|name| name.to_str()).map(str::to_owned) else {
+        let Some(slug) = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
             continue;
         };
         match read_meta(&dir).and_then(|meta| Ok((meta, read_claims(&dir)?))) {
@@ -651,7 +885,7 @@ fn slugify(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Project, NATIONS_DIR, PLAYERS_DIR};
+    use super::{AggregateStatus, NATIONS_DIR, PLAYERS_DIR, Project};
     use crate::backend::page::{PageData, PageKind};
     use std::fs;
     use std::path::PathBuf;
@@ -678,15 +912,24 @@ mod tests {
         use crate::backend::map::{ChunkPos, ClaimLayer};
 
         let dir = TempDir::new();
-        let mut project = Project::create(&dir.0, "Campaign", None).expect("create");
+        let mut project = Project::create(&dir.0, "Campaign", None, crate::backend::test_author())
+            .expect("create");
         let source = dir.0.join("export.png");
-        image::RgbaImage::new(64, 48).save(&source).expect("write png");
+        image::RgbaImage::new(64, 48)
+            .save(&source)
+            .expect("write png");
 
         let slug = project
             .create_map("Overworld", &source, 1.0, [-32.0, -24.0], "Overworld")
             .expect("create map");
         assert_eq!(slug, "overworld");
-        assert!(project.map_dir(&slug).expect("dir").join("base.png").is_file());
+        assert!(
+            project
+                .map_dir(&slug)
+                .expect("dir")
+                .join("base.png")
+                .is_file()
+        );
         assert_eq!(project.maps().len(), 1);
         assert_eq!(project.maps()[0].meta.image_size, [64, 48]);
         assert!(
@@ -696,10 +939,16 @@ mod tests {
             "non-image extensions are rejected"
         );
         assert!(
-            project.create_map("Zero", &source, 0.0, [0.0, 0.0], "").is_err(),
+            project
+                .create_map("Zero", &source, 0.0, [0.0, 0.0], "")
+                .is_err(),
             "scale must be positive"
         );
-        assert_eq!(project.maps().len(), 1, "failed imports leave nothing behind");
+        assert_eq!(
+            project.maps().len(),
+            1,
+            "failed imports leave nothing behind"
+        );
 
         let again = project
             .create_map("Overworld", &source, 2.0, [0.0, 0.0], "")
@@ -718,7 +967,9 @@ mod tests {
         doc.claims.set(ChunkPos::new(-1, -1), Some(nation));
         doc.claims.set(ChunkPos::new(0, -1), Some(nation));
         doc.meta.px_per_block = 4.0;
-        project.save_map(&slug, &doc.meta, &doc.claims).expect("save");
+        project
+            .save_map(&slug, &doc.meta, &doc.claims)
+            .expect("save");
         assert_eq!(project.maps()[0].counts.get(&nation), Some(&2));
         assert_eq!(project.maps()[0].block_area.get(&nation), Some(&512));
 
@@ -738,7 +989,8 @@ mod tests {
     #[test]
     fn rename_rewrites_links_and_nation_field() {
         let dir = TempDir::new();
-        let mut project = Project::create(&dir.0, "Campaign", None).expect("create");
+        let mut project = Project::create(&dir.0, "Campaign", None, crate::backend::test_author())
+            .expect("create");
         let rome = project
             .create_page(
                 &dir.0.join(NATIONS_DIR),
@@ -775,5 +1027,190 @@ mod tests {
             other => panic!("expected player, got {other:?}"),
         }
         assert_eq!(player.frontmatter.kind(), PageKind::Player);
+    }
+
+    fn author(name: &str, color: [u8; 3]) -> crate::backend::Author {
+        crate::backend::Author::new(name, color).expect("author")
+    }
+
+    #[test]
+    fn projects_without_an_author_still_open() {
+        let dir = TempDir::new();
+        fs::write(dir.0.join("project.json"), r#"{"schema":1,"name":"Old"}"#).expect("meta");
+        let project = Project::open(&dir.0).expect("open");
+        assert!(project.meta.author.is_none());
+        assert_eq!(project.meta.name, "Old");
+    }
+
+    #[test]
+    fn saving_a_page_blames_only_the_lines_that_changed() {
+        let dir = TempDir::new();
+        let mut project = Project::create(&dir.0, "Campaign", None, author("Ada", [196, 92, 38]))
+            .expect("create");
+        let id = project
+            .create_page(
+                &dir.0.join(NATIONS_DIR),
+                crate::backend::page::Frontmatter::note("Rome".to_owned()),
+                "alpha\nbeta",
+            )
+            .expect("page");
+        project
+            .save_page(
+                id,
+                project.summary(id).expect("summary").frontmatter.clone(),
+                "alpha\nbeta\ngamma",
+            )
+            .expect("save");
+        let spans = project.blame.spans(id);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, 2);
+        assert_eq!(spans[0].end, 3);
+        assert_eq!(spans[0].name, "Ada");
+        project.delete_page(id).expect("delete");
+        assert!(project.blame.spans(id).is_empty());
+        assert!(
+            Project::open(&dir.0)
+                .expect("reopen")
+                .blame
+                .spans(id)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn import_matches_relative_paths_and_keeps_titles_and_ids_unique() {
+        let base_dir = TempDir::new();
+        let source_dir = TempDir::new();
+        let mut base =
+            Project::create(&base_dir.0, "Base", None, author("Ada", [196, 92, 38])).expect("base");
+        let mut source =
+            Project::create(&source_dir.0, "Source", None, author("Bea", [40, 90, 160]))
+                .expect("source");
+
+        let shared_id = Uuid::new_v4();
+        let mut taken = crate::backend::page::Frontmatter::note("Taken".to_owned());
+        taken.id = shared_id;
+        base.create_page(&base_dir.0, taken, "already here")
+            .expect("taken");
+
+        let mut colliding = crate::backend::page::Frontmatter::note("Taken".to_owned());
+        colliding.id = shared_id;
+        let imported_id = source
+            .create_page(
+                &source_dir.0.join(NATIONS_DIR),
+                colliding,
+                "from bea\nsecond",
+            )
+            .expect("source page");
+        assert!(!base.has_relative(std::path::Path::new("Nations/taken.md")));
+
+        let copied = base.import_page(&source, imported_id).expect("import");
+        assert_ne!(copied, shared_id);
+        assert!(base.has_relative(std::path::Path::new("Nations/taken.md")));
+        let page = base.load_page(copied).expect("load");
+        assert_eq!(page.frontmatter.title, "Taken (Bea)");
+        assert_eq!(page.body.contents(), "from bea\nsecond");
+        let spans = base.blame.spans(copied);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            (spans[0].start, spans[0].end, spans[0].name.as_str()),
+            (0, 2, "Bea")
+        );
+
+        let again = base.import_page(&source, imported_id);
+        assert!(again.is_err(), "the same path cannot be copied twice");
+    }
+
+    #[test]
+    fn append_keeps_existing_blame_and_adds_the_source_lines() {
+        let base_dir = TempDir::new();
+        let source_dir = TempDir::new();
+        let mut base =
+            Project::create(&base_dir.0, "Base", None, author("Ada", [196, 92, 38])).expect("base");
+        let source = Project::create(&source_dir.0, "Source", None, author("Bea", [40, 90, 160]))
+            .expect("source");
+        let base_id = base
+            .create_page(
+                &base_dir.0.join(NATIONS_DIR),
+                crate::backend::page::Frontmatter::note("Rome".to_owned()),
+                "keep",
+            )
+            .expect("base page");
+        base.save_page(
+            base_id,
+            base.summary(base_id).expect("summary").frontmatter.clone(),
+            "keep\nours",
+        )
+        .expect("blame the second line");
+        let mut source = source;
+        let source_id = source
+            .create_page(
+                &source_dir.0.join(NATIONS_DIR),
+                crate::backend::page::Frontmatter::note("Rome".to_owned()),
+                "skip\ntake\nalso",
+            )
+            .expect("source page");
+        assert!(
+            base.has_relative(&source.relative(&source.summary(source_id).expect("summary").path))
+        );
+
+        base.append_imported_lines(&source, source_id, &[2, 1])
+            .expect("append");
+        let page = base.load_page(base_id).expect("reload");
+        assert_eq!(page.body.contents(), "keep\nours\n\ntake\nalso");
+        let expanded = base.blame.expand(base_id, 5);
+        let names: Vec<_> = expanded
+            .iter()
+            .map(|author| author.as_ref().map(|author| author.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![None, Some("Ada"), None, Some("Bea"), Some("Bea")]
+        );
+    }
+
+    #[test]
+    fn aggregate_status_ignores_page_id_and_flags_body_changes() {
+        let base_dir = TempDir::new();
+        let source_dir = TempDir::new();
+        let mut base =
+            Project::create(&base_dir.0, "Base", None, author("Ada", [196, 92, 38])).expect("base");
+        let mut source =
+            Project::create(&source_dir.0, "Source", None, author("Bea", [40, 90, 160]))
+                .expect("source");
+        base.create_page(
+            &base_dir.0.join(NATIONS_DIR),
+            crate::backend::page::Frontmatter::note("Rome".to_owned()),
+            "same text",
+        )
+        .expect("base page");
+        let source_id = source
+            .create_page(
+                &source_dir.0.join(NATIONS_DIR),
+                crate::backend::page::Frontmatter::note("Rome".to_owned()),
+                "same text",
+            )
+            .expect("source page");
+        let relative = source.relative(&source.summary(source_id).expect("summary").path);
+        assert_eq!(
+            base.aggregate_status(&source, &relative),
+            AggregateStatus::Same
+        );
+
+        source
+            .save_page(
+                source_id,
+                source.summary(source_id).expect("summary").frontmatter.clone(),
+                "changed text",
+            )
+            .expect("edit");
+        assert_eq!(
+            base.aggregate_status(&source, &relative),
+            AggregateStatus::Different
+        );
+        assert_eq!(
+            base.aggregate_status(&source, std::path::Path::new("Nations/missing.md")),
+            AggregateStatus::Missing
+        );
     }
 }

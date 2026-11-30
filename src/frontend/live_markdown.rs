@@ -12,8 +12,20 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{EventFilter, FontFamily, FontId, Galley, Sense, TextStyle};
 
-use crate::backend::{suggest_link_titles, Project, TemplateKind};
+use crate::backend::{
+    Author, BlameSpan, Project, TemplateKind, assign_lines, line_index_at, suggest_link_titles,
+};
 use crate::frontend::UiAction;
+
+/// Saved blame plus the local author, so the gutter can follow unsaved edits.
+pub(crate) struct BlamePaint<'a> {
+    pub saved_body: &'a str,
+    pub spans: &'a [BlameSpan],
+    pub local: Option<&'a Author>,
+}
+
+const TEXT_PAD: f32 = 4.0;
+const GUTTER_WIDTH: f32 = 8.0;
 
 /// Most rows the `[[` suggestion popup shows.
 const MAX_SUGGESTIONS: usize = 8;
@@ -92,6 +104,7 @@ pub(crate) fn show(
     parent: &Path,
     body: &mut String,
     state: &mut LiveMarkdownState,
+    blame: Option<BlamePaint<'_>>,
 ) -> UiAction {
     let cursor_before = state.cursor;
     // Keys go to the surface only while egui focus is on it. `state.focused`
@@ -133,14 +146,15 @@ pub(crate) fn show(
         None => state.suggestion_key = None,
     }
 
-    let wrap_width = (ui.available_width() - 8.0).max(0.0);
+    let text_inset = TEXT_PAD + if blame.is_some() { GUTTER_WIDTH } else { 0.0 };
+    let wrap_width = (ui.available_width() - text_inset - TEXT_PAD).max(0.0);
     let spacing_y = ui.spacing().item_spacing.y;
     let layout = build_layout(body);
     let mut galleys = Vec::with_capacity(layout.blocks.len());
     let mut content_height = spacing_y;
     for block in &layout.blocks {
-        let galley =
-            ui.fonts_mut(|fonts| fonts.layout_job(layout_job(project, body, block, ui, wrap_width)));
+        let galley = ui
+            .fonts_mut(|fonts| fonts.layout_job(layout_job(project, body, block, ui, wrap_width)));
         content_height += galley.size().y + spacing_y;
         galleys.push(galley);
     }
@@ -153,7 +167,7 @@ pub(crate) fn show(
     // click places the caret so the link text can be edited.
     let (was_focused, caret) = (state.focused, state.cursor);
     let link_at = |pos: egui::Pos2| {
-        let cursor = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y);
+        let cursor = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y, text_inset);
         wiki_link_at(body, &layout, cursor)
             .filter(|(range, _)| !(was_focused && range.start < caret && caret < range.end))
     };
@@ -169,7 +183,8 @@ pub(crate) fn show(
             .input(|input| input.pointer.press_origin())
             .or_else(|| response.interact_pointer_pos());
         if let Some(pos) = origin {
-            let start = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y);
+            let start =
+                cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y, text_inset);
             state.anchor = if shift {
                 state.anchor.or(Some(state.cursor))
             } else {
@@ -180,7 +195,7 @@ pub(crate) fn show(
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
     {
-        state.cursor = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y);
+        state.cursor = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y, text_inset);
     }
     if response.clicked() {
         let link = response
@@ -195,7 +210,8 @@ pub(crate) fn show(
             state.preferred_x = None;
             response.request_focus();
             if let Some(pos) = response.interact_pointer_pos() {
-                let clicked = cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y);
+                let clicked =
+                    cursor_at_pointer(body, &layout, &galleys, rect, pos, spacing_y, text_inset);
                 move_caret(state, clicked, shift);
                 // Double click selects the word, triple click the line.
                 if response.triple_clicked() {
@@ -237,6 +253,9 @@ pub(crate) fn show(
         });
     }
 
+    let line_authors = blame
+        .as_ref()
+        .map(|blame| assign_lines(blame.saved_body, blame.spans, body, blame.local));
     let painter = ui.painter_at(rect);
     let mut caret_bottom = None;
     let mut cursor_y = rect.top() + spacing_y;
@@ -246,13 +265,21 @@ pub(crate) fn show(
         .focused
         .then(|| block_index_for_cursor(&layout, state.cursor))
         .flatten();
-    let selection = state
-        .focused
-        .then(|| selection_range(state))
-        .flatten();
+    let selection = state.focused.then(|| selection_range(state)).flatten();
     let mut caret_rect = None;
     for (index, (block, galley)) in layout.blocks.iter().zip(&galleys).enumerate() {
-        let pos = egui::pos2(rect.left() + 4.0, cursor_y);
+        let pos = egui::pos2(rect.left() + text_inset, cursor_y);
+        if let Some(authors) = &line_authors {
+            paint_blame_gutter(
+                ui,
+                body,
+                block,
+                authors,
+                rect.left(),
+                cursor_y,
+                galley.size().y,
+            );
+        }
         if let Some(selection) = &selection {
             for highlight in selection_rects(body, block, galley, selection) {
                 painter.rect_filled(
@@ -380,7 +407,10 @@ fn link_suggestions(
     }
     // Nothing left to complete once a closed link already names the page.
     let closed = context.replace_end > cursor;
-    if closed && titles.len() == 1 && body[context.query_start..context.replace_end - 2] == titles[0] {
+    if closed
+        && titles.len() == 1
+        && body[context.query_start..context.replace_end - 2] == titles[0]
+    {
         return None;
     }
     Some(LinkSuggestions {
@@ -585,7 +615,8 @@ fn inline_runs(source: &str, range: SourceRange) -> Vec<TextRun> {
     let mut runs = Vec::new();
     let mut i = 0usize;
     while i < slice.len() {
-        if let Some(run) = match_wiki(slice, i).or_else(|| match_wrapped(slice, i, '`', RunKind::Code))
+        if let Some(run) = match_wiki(slice, i)
+            .or_else(|| match_wrapped(slice, i, '`', RunKind::Code))
             .or_else(|| match_wrapped(slice, i, '*', RunKind::Emphasis))
         {
             if run.0 > i {
@@ -631,7 +662,12 @@ fn match_wiki(slice: &str, start: usize) -> Option<(usize, usize, RunKind)> {
     Some((start, start + 2 + end + 2, RunKind::WikiLink))
 }
 
-fn match_wrapped(slice: &str, start: usize, marker: char, kind: RunKind) -> Option<(usize, usize, RunKind)> {
+fn match_wrapped(
+    slice: &str,
+    start: usize,
+    marker: char,
+    kind: RunKind,
+) -> Option<(usize, usize, RunKind)> {
     let bytes = slice.as_bytes();
     if bytes.get(start).copied() != Some(marker as u8) {
         return None;
@@ -733,6 +769,69 @@ fn format_for(ui: &egui::Ui, block: BlockKind, run: RunKind) -> TextFormat {
     format
 }
 
+fn paint_blame_gutter(
+    ui: &egui::Ui,
+    body: &str,
+    block: &Block,
+    authors: &[Option<Author>],
+    left: f32,
+    top: f32,
+    height: f32,
+) {
+    let start = line_index_at(body, block.range.start);
+    let end = if block.range.end > block.range.start {
+        line_index_at(body, block.range.end - 1).max(start)
+    } else {
+        start
+    };
+    let count = end - start + 1;
+    let pointer = ui.input(|input| input.pointer.hover_pos());
+    for offset in 0..count {
+        let Some(author) = authors.get(start + offset).and_then(Option::as_ref) else {
+            continue;
+        };
+        let [red, green, blue] = author.rgb();
+        let y0 = top + height * offset as f32 / count as f32;
+        let y1 = top + height * (offset + 1) as f32 / count as f32;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(left, y0), egui::pos2(left + 4.0, y1)),
+            0.0,
+            egui::Color32::from_rgb(red, green, blue),
+        );
+        let hover = egui::Rect::from_min_max(
+            egui::pos2(left, y0),
+            egui::pos2(left + GUTTER_WIDTH, y1),
+        );
+        if pointer.is_some_and(|pos| hover.contains(pos)) {
+            show_author_tip(ui, &author.name);
+        }
+    }
+}
+
+fn show_author_tip(ui: &egui::Ui, name: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x;
+    // The popup frame eats into the text width. Size the window to the name
+    // so an unbroken name stays on one line instead of wrapping mid-word.
+    let chrome = ui.spacing().menu_margin.sum().x + ui.visuals().window_stroke().width * 2.0;
+    egui::Tooltip::always_open(
+        ui.ctx().clone(),
+        ui.layer_id(),
+        egui::Id::new(("blame_author_tip", name)),
+        egui::PopupAnchor::Pointer,
+    )
+    .gap(12.0)
+    .width(text_width + chrome + 2.0)
+    .show(|ui| {
+        ui.set_min_width(text_width);
+        ui.add(egui::Label::new(name).extend());
+    });
+}
+
 fn cursor_at_pointer(
     source: &str,
     layout: &DocumentLayout,
@@ -740,13 +839,14 @@ fn cursor_at_pointer(
     rect: egui::Rect,
     pos: egui::Pos2,
     spacing_y: f32,
+    text_inset: f32,
 ) -> usize {
     let mut cursor_y = rect.top() + spacing_y;
     for (index, (block, galley)) in layout.blocks.iter().zip(galleys).enumerate() {
         let height = galley.size().y + spacing_y;
         let is_last = index + 1 == layout.blocks.len();
         if pos.y <= cursor_y + height || is_last {
-            let local = egui::vec2(pos.x - rect.left() - 4.0, pos.y - cursor_y);
+            let local = egui::vec2(pos.x - rect.left() - text_inset, pos.y - cursor_y);
             let cursor = galley.cursor_from_pos(local);
             let byte = char_to_byte_index(&source[block.range.clone()], cursor.index);
             return (block.range.start + byte).min(content_end(source, block));
@@ -846,7 +946,13 @@ fn prev_word_boundary(body: &str, index: usize) -> usize {
     }
     match chars.peek() {
         None => 0,
-        Some(&(at, '\n')) => if pos == index { at } else { pos },
+        Some(&(at, '\n')) => {
+            if pos == index {
+                at
+            } else {
+                pos
+            }
+        }
         Some(&(_, first)) => {
             let class = char_class(first);
             for (at, ch) in chars {
@@ -873,7 +979,13 @@ fn next_word_boundary(body: &str, index: usize) -> usize {
     }
     match chars.peek() {
         None => body.len(),
-        Some(&(at, '\n')) => if pos == index { index + at + 1 } else { pos },
+        Some(&(at, '\n')) => {
+            if pos == index {
+                index + at + 1
+            } else {
+                pos
+            }
+        }
         Some(&(_, first)) => {
             let class = char_class(first);
             for (at, ch) in chars {
@@ -998,7 +1110,11 @@ fn apply_text_input(ui: &egui::Ui, body: &mut String, state: &mut LiveMarkdownSt
                     ..
                 } if !modifiers.alt => {
                     state.preferred_x = None;
-                    let target = if modifiers.command { 0 } else { line_start(body, state.cursor) };
+                    let target = if modifiers.command {
+                        0
+                    } else {
+                        line_start(body, state.cursor)
+                    };
                     move_caret(state, target, modifiers.shift);
                 }
                 egui::Event::Key {
@@ -1126,7 +1242,10 @@ fn selection_rects(
     };
     let x_at = |index: usize, prefer_next_row: bool| {
         galley
-            .pos_from_cursor(egui::text::CCursor { index, prefer_next_row })
+            .pos_from_cursor(egui::text::CCursor {
+                index,
+                prefer_next_row,
+            })
             .min
             .x
     };
@@ -1146,7 +1265,10 @@ fn selection_rects(
     }
     if with_break && let Some(last) = galley.rows.last() {
         let x = x_at(row_start, false);
-        rects.push(egui::Rect::from_x_y_ranges(x..=x + 4.0, last.rect().y_range()));
+        rects.push(egui::Rect::from_x_y_ranges(
+            x..=x + 4.0,
+            last.rect().y_range(),
+        ));
     }
     rects
 }
@@ -1189,7 +1311,10 @@ fn cursor_at_content_pos(
 ///
 /// Clicks and vertical moves clamp here so they never land on the next line's start.
 fn content_end(source: &str, block: &Block) -> usize {
-    block.range.start + source[block.range.clone()].trim_end_matches(['\r', '\n']).len()
+    block.range.start
+        + source[block.range.clone()]
+            .trim_end_matches(['\r', '\n'])
+            .len()
 }
 
 fn prev_char_boundary(text: &str, index: usize) -> usize {
@@ -1230,9 +1355,9 @@ fn char_to_byte_index(slice: &str, chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        block_index_for_cursor, build_layout, delete_selection, next_word_boundary, prev_word_boundary, line_end, line_start, link_context,
-        move_caret, replace_selection, selection_range, wiki_link_at, word_range, BlockKind,
-        LiveMarkdownState, RunKind,
+        BlockKind, LiveMarkdownState, RunKind, block_index_for_cursor, build_layout,
+        delete_selection, line_end, line_start, link_context, move_caret, next_word_boundary,
+        prev_word_boundary, replace_selection, selection_range, wiki_link_at, word_range,
     };
 
     struct Harness {
@@ -1250,7 +1375,13 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("mot-live-{}", uuid::Uuid::new_v4()));
             Self {
                 ctx: egui::Context::default(),
-                project: crate::backend::Project::create(&dir, "Test", None).expect("project"),
+                project: crate::backend::Project::create(
+                    &dir,
+                    "Test",
+                    None,
+                    crate::backend::test_author(),
+                )
+                .expect("project"),
                 body: body.to_owned(),
                 state: LiveMarkdownState {
                     cursor: body.len(),
@@ -1285,6 +1416,7 @@ mod tests {
                     std::path::Path::new(""),
                     &mut self.body,
                     &mut self.state,
+                    None,
                 );
             });
         }
@@ -1351,11 +1483,23 @@ mod tests {
         let mut live = Harness::new("alpha beta gamma");
         live.frame(vec![]);
         live.key(egui::Key::ArrowLeft, egui::Modifiers::COMMAND);
-        assert_eq!((live.state.cursor, selection_range(&live.state)), (11, None));
-        live.key(egui::Key::ArrowLeft, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
-        live.key(egui::Key::ArrowLeft, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        assert_eq!(
+            (live.state.cursor, selection_range(&live.state)),
+            (11, None)
+        );
+        live.key(
+            egui::Key::ArrowLeft,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        );
+        live.key(
+            egui::Key::ArrowLeft,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        );
         assert_eq!(selection_range(&live.state), Some(0..11));
-        live.key(egui::Key::ArrowRight, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        live.key(
+            egui::Key::ArrowRight,
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        );
         assert_eq!(selection_range(&live.state), Some(5..11));
         // Ctrl+Backspace deletes a word; with a selection it deletes just that.
         live.key(egui::Key::Backspace, egui::Modifiers::COMMAND);
@@ -1392,7 +1536,10 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         let selection = selection_range(&live.state).expect("drag selects");
-        assert_eq!(selection.end, 11, "dragging past the end selects to the end");
+        assert_eq!(
+            selection.end, 11,
+            "dragging past the end selects to the end"
+        );
         assert!(selection.start < 3, "{selection:?}");
         // Typing over a mouse selection replaces it.
         live.frame(vec![egui::Event::Text("Z".to_owned())]);
@@ -1414,7 +1561,10 @@ mod tests {
         let mut state = selected(3, 8);
         assert_eq!(selection_range(&state), Some(3..8));
         replace_selection(&mut body, &mut state, "p");
-        assert_eq!((body.as_str(), state.cursor, state.anchor), ("helprld", 4, None));
+        assert_eq!(
+            (body.as_str(), state.cursor, state.anchor),
+            ("helprld", 4, None)
+        );
 
         let mut body = String::from("a\nbc\nd");
         let mut state = selected(1, 5);
@@ -1527,7 +1677,12 @@ mod tests {
         let source = "# Rome\nSee [[Caesar]].\n";
         let layout = build_layout(source);
         assert_eq!(layout.blocks[0].kind, BlockKind::Heading(1));
-        assert!(layout.blocks[1].runs.iter().any(|run| run.kind == RunKind::WikiLink));
+        assert!(
+            layout.blocks[1]
+                .runs
+                .iter()
+                .any(|run| run.kind == RunKind::WikiLink)
+        );
         let wiki = layout.blocks[1]
             .runs
             .iter()

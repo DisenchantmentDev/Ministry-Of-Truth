@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use egui_commonmark::CommonMarkCache;
 use uuid::Uuid;
 
-use crate::backend::{Frontmatter, Page};
+use crate::backend::{BlameSpan, DEFAULT_AUTHOR_COLOR, Frontmatter, Page, Project};
+use crate::frontend::Dialog;
 use crate::frontend::live_markdown::LiveMarkdownState;
 use crate::frontend::map_state::MapSession;
-use crate::frontend::Dialog;
 
 /// Which markdown surface is in the main pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -62,6 +62,8 @@ pub struct OpenPage {
     pub saved_body: String,
     pub frontmatter: Frontmatter,
     pub body: String,
+    /// Authors of `saved_body`. The live editor re-attributes unsaved edits from this.
+    pub blame: Vec<BlameSpan>,
 }
 
 impl OpenPage {
@@ -74,21 +76,50 @@ impl OpenPage {
             saved_body: body.clone(),
             frontmatter: page.frontmatter,
             body,
+            blame: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_blame(mut self, blame: Vec<BlameSpan>) -> Self {
+        self.blame = blame;
+        self
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
         self.frontmatter != self.saved_frontmatter || self.body != self.saved_body
     }
 
-    pub(crate) fn mark_saved(&mut self, frontmatter: Frontmatter, body: String, path: PathBuf) {
+    pub(crate) fn mark_saved(
+        &mut self,
+        frontmatter: Frontmatter,
+        body: String,
+        path: PathBuf,
+        blame: Vec<BlameSpan>,
+    ) {
         self.id = frontmatter.id;
         self.path = path;
         self.saved_frontmatter = frontmatter.clone();
         self.saved_body = body.clone();
         self.frontmatter = frontmatter;
         self.body = body;
+        self.blame = blame;
     }
+}
+
+/// One other project opened into the aggregation tree.
+pub struct AggregationSource {
+    pub path: PathBuf,
+    pub project: Option<Project>,
+    pub error: Option<String>,
+}
+
+/// Lines from an imported page, waiting to be copied into the base project.
+pub struct ImportSelection {
+    pub source_root: PathBuf,
+    pub page_id: Uuid,
+    pub relative: PathBuf,
+    pub lines: Vec<String>,
+    pub checked: Vec<bool>,
 }
 
 /// A page open in a movable, resizable overlay window.
@@ -128,6 +159,11 @@ pub struct Session {
     pub map: Option<MapSession>,
     pub new_name: String,
     pub new_date: String,
+    pub new_author: String,
+    pub new_author_color: [u8; 3],
+    pub sources: Vec<AggregationSource>,
+    /// External pages open in floating windows during aggregation.
+    pub imports: Vec<ImportSelection>,
 }
 
 impl Default for Session {
@@ -144,6 +180,10 @@ impl Default for Session {
             map: None,
             new_name: String::new(),
             new_date: String::new(),
+            new_author: String::new(),
+            new_author_color: DEFAULT_AUTHOR_COLOR,
+            sources: Vec::new(),
+            imports: Vec::new(),
         }
     }
 }

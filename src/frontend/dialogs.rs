@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::backend::TemplateKind;
-use crate::frontend::{pick_image, Dialog, ImportMapForm, UiAction};
+use crate::frontend::{Dialog, ImportMapForm, UiAction, pick_image};
 
 pub(crate) fn show(ui: &mut egui::Ui, dialog: &mut Dialog) -> UiAction {
     let current = std::mem::take(dialog);
@@ -28,6 +28,7 @@ fn render(ui: &mut egui::Ui, dialog: Dialog) -> (Dialog, UiAction) {
         Dialog::DeleteFolder { dir } => confirm_delete_folder(ui, dir),
         Dialog::ImportMap(form) => import_map(ui, form),
         Dialog::DeleteMap { slug, name } => confirm_delete_map(ui, slug, name),
+        Dialog::SetAuthor { name, color } => set_author(ui, name, color),
     }
 }
 
@@ -53,7 +54,8 @@ fn create_page(
             }
             ui.label("Title");
             let response = ui.text_edit_singleline(&mut title);
-            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (ui.button("Create").clicked() || enter) && !title.trim().is_empty() {
                 action = UiAction::SubmitCreatePage {
                     parent: parent.clone(),
@@ -94,7 +96,8 @@ fn create_folder(ui: &mut egui::Ui, parent: PathBuf, mut name: String) -> (Dialo
         .show(ui.ctx(), |ui| {
             ui.label("Folder name");
             let response = ui.text_edit_singleline(&mut name);
-            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (ui.button("Create").clicked() || enter) && !name.trim().is_empty() {
                 action = UiAction::SubmitCreateFolder {
                     parent: parent.clone(),
@@ -106,7 +109,11 @@ fn create_folder(ui: &mut egui::Ui, parent: PathBuf, mut name: String) -> (Dialo
                 close = true;
             }
         });
-    finished(close || !open, action, Dialog::CreateFolder { parent, name })
+    finished(
+        close || !open,
+        action,
+        Dialog::CreateFolder { parent, name },
+    )
 }
 
 fn rename_page(ui: &mut egui::Ui, id: Uuid, mut title: String) -> (Dialog, UiAction) {
@@ -121,7 +128,8 @@ fn rename_page(ui: &mut egui::Ui, id: Uuid, mut title: String) -> (Dialog, UiAct
         .show(ui.ctx(), |ui| {
             ui.label("Title");
             let response = ui.text_edit_singleline(&mut title);
-            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (ui.button("Rename").clicked() || enter) && !title.trim().is_empty() {
                 action = UiAction::SubmitRenamePage {
                     id,
@@ -148,7 +156,8 @@ fn rename_folder(ui: &mut egui::Ui, dir: PathBuf, mut name: String) -> (Dialog, 
         .show(ui.ctx(), |ui| {
             ui.label("Folder name");
             let response = ui.text_edit_singleline(&mut name);
-            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (ui.button("Rename").clicked() || enter) && !name.trim().is_empty() {
                 action = UiAction::SubmitRenameFolder {
                     dir: dir.clone(),
@@ -182,11 +191,7 @@ fn confirm_delete_page(ui: &mut egui::Ui, id: Uuid, title: String) -> (Dialog, U
                 close = true;
             }
         });
-    finished(
-        close || !open,
-        action,
-        Dialog::DeletePage { id, title },
-    )
+    finished(close || !open, action, Dialog::DeletePage { id, title })
 }
 
 fn confirm_delete_folder(ui: &mut egui::Ui, dir: PathBuf) -> (Dialog, UiAction) {
@@ -242,7 +247,10 @@ fn import_map(ui: &mut egui::Ui, mut form: ImportMapForm) -> (Dialog, UiAction) 
                     .image
                     .as_ref()
                     .and_then(|path| path.file_name())
-                    .map_or_else(|| "No image chosen".to_owned(), |name| name.to_string_lossy().into_owned());
+                    .map_or_else(
+                        || "No image chosen".to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
                 ui.label(shown);
             });
             egui::ComboBox::from_label("Dimension")
@@ -261,7 +269,11 @@ fn import_map(ui: &mut egui::Ui, mut form: ImportMapForm) -> (Dialog, UiAction) 
                 ui.label("Z");
                 ui.add(egui::TextEdit::singleline(&mut form.origin_z).desired_width(80.0));
             });
-            ui.label(egui::RichText::new("You can refine these later in the map's Calibration panel.").small().weak());
+            ui.label(
+                egui::RichText::new("You can refine these later in the map's Calibration panel.")
+                    .small()
+                    .weak(),
+            );
             let ready = form.image.is_some() && !form.name.trim().is_empty();
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new("Import")).clicked() {
@@ -317,6 +329,40 @@ fn confirm_delete_map(ui: &mut egui::Ui, slug: String, name: String) -> (Dialog,
             }
         });
     finished(close || !open, action, Dialog::DeleteMap { slug, name })
+}
+
+fn set_author(ui: &mut egui::Ui, mut name: String, mut color: [u8; 3]) -> (Dialog, UiAction) {
+    let mut close = false;
+    let mut action = UiAction::None;
+    let mut open = true;
+    egui::Window::new("Project author")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(420.0);
+            ui.label("This project has no author yet. Your name and color are stored with the project and used for blame.");
+            ui.label("Your name");
+            let response = ui.text_edit_singleline(&mut name);
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                ui.color_edit_button_srgb(&mut color);
+            });
+            let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let ready = !name.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new("Save")).clicked() || (enter && ready) {
+                action = UiAction::SubmitAuthor {
+                    name: name.clone(),
+                    color,
+                };
+                close = true;
+            }
+            if ui.button("Cancel").clicked() {
+                close = true;
+            }
+        });
+    finished(close || !open, action, Dialog::SetAuthor { name, color })
 }
 
 fn finished(close: bool, action: UiAction, dialog: Dialog) -> (Dialog, UiAction) {

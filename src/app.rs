@@ -5,11 +5,12 @@ use egui::{FontFamily, FontId, TextStyle};
 use uuid::Uuid;
 
 use crate::backend::{
-    instantiate, parse_start_date, Frontmatter, MotError, Page, Project, Result, TemplateKind,
+    Author, DEFAULT_AUTHOR_COLOR, Frontmatter, MotError, Page, Project, Result, TemplateKind,
+    instantiate, parse_start_date, same_folder, split_lines,
 };
 use crate::frontend::{
-    pick_folder, show_launch, show_project, Dialog, FloatingPage, ImportMapForm, MainView,
-    MapSession, NationTab, OpenPage, Session, UiAction,
+    AggregationSource, Dialog, FloatingPage, ImportMapForm, ImportSelection, MainView, MapSession,
+    NationTab, OpenPage, Session, UiAction, pick_folder, show_launch, show_project,
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -20,10 +21,26 @@ pub struct Application {
     open_page_id: Option<Uuid>,
     open_map_slug: Option<String>,
     pub(crate) main_view: MainView,
+    #[serde(default)]
+    pub(crate) show_blame: bool,
+    /// Floating color-to-author key.
+    #[serde(default)]
+    pub(crate) show_blame_key: bool,
+    /// Imported project folders, remembered per base project. Paths stay out of `project.json`.
+    #[serde(default)]
+    aggregations: Vec<ProjectAggregation>,
     #[serde(skip)]
     pub(crate) project: Option<Project>,
     #[serde(skip)]
     pub(crate) session: Session,
+}
+
+/// Machine-local list of projects opened in aggregation mode.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ProjectAggregation {
+    project_dir: PathBuf,
+    active: bool,
+    sources: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, PartialEq, Clone, Copy, Eq, serde::Deserialize, serde::Serialize)]
@@ -41,6 +58,9 @@ impl Default for Application {
             open_page_id: None,
             open_map_slug: None,
             main_view: MainView::Page,
+            show_blame: false,
+            show_blame_key: false,
+            aggregations: Vec::new(),
             project: None,
             session: Session::default(),
         }
@@ -96,6 +116,9 @@ impl Application {
                     self.main_view = saved_view;
                 }
                 self.restore_map(saved_view);
+                if self.aggregation_active() {
+                    self.load_aggregation_sources();
+                }
             }
             Err(err) => {
                 self.state = WindowState::Landing;
@@ -142,6 +165,13 @@ impl Application {
                 {
                     actions.push(UiAction::Save);
                 }
+                let mut aggregate = self.aggregation_active();
+                let aggregate_response = ui.add_enabled_ui(in_project, |ui| {
+                    ui.checkbox(&mut aggregate, "Aggregate projects")
+                });
+                if aggregate_response.inner.changed() {
+                    actions.push(UiAction::ToggleAggregation);
+                }
                 if ui
                     .add_enabled(in_project, egui::Button::new("Close project"))
                     .clicked()
@@ -150,6 +180,20 @@ impl Application {
                 }
                 if !cfg!(target_arch = "wasm32") && ui.button("Quit").clicked() {
                     ui.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("View", |ui| {
+                let mut show_blame = self.show_blame;
+                if ui.checkbox(&mut show_blame, "Blame highlighting").changed() {
+                    actions.push(UiAction::SetBlameHighlight(show_blame));
+                }
+                let mut show_key = self.show_blame_key;
+                if ui
+                    .add_enabled_ui(in_project, |ui| ui.checkbox(&mut show_key, "Blame key"))
+                    .inner
+                    .changed()
+                {
+                    actions.push(UiAction::SetBlameKey(show_key));
                 }
             });
             if let Some(name) = name {
@@ -166,7 +210,8 @@ impl Application {
     fn body(&mut self, ui: &mut egui::Ui) -> Vec<UiAction> {
         match self.state {
             WindowState::Landing => {
-                let last = (!self.project_dir.as_os_str().is_empty()).then(|| self.project_dir.clone());
+                let last =
+                    (!self.project_dir.as_os_str().is_empty()).then(|| self.project_dir.clone());
                 vec![show_launch(ui, &mut self.session, last.as_deref())]
             }
             WindowState::Project => show_project(ui, self),
@@ -198,7 +243,38 @@ impl Application {
             UiAction::OpenFolder(path) => self.open_folder(&path),
             UiAction::CloseProject => self.close_project(),
             UiAction::OpenProject(path) => self.open_project(path),
-            UiAction::CreateProject { folder, name, date } => self.create_project(folder, name, date),
+            UiAction::CreateProject {
+                folder,
+                name,
+                date,
+                author_name,
+                author_color,
+            } => self.create_project(folder, name, date, author_name, author_color),
+            UiAction::ToggleAggregation => self.toggle_aggregation(),
+            UiAction::SetBlameHighlight(show) => {
+                self.show_blame = show;
+                Ok(())
+            }
+            UiAction::SetBlameKey(show) => {
+                self.show_blame_key = show;
+                Ok(())
+            }
+            UiAction::SubmitAuthor { name, color } => self.submit_author(name, color),
+            UiAction::AddAggregationSource(path) => self.add_aggregation_source(path),
+            UiAction::RemoveAggregationSource(path) => self.remove_aggregation_source(path),
+            UiAction::PreviewExternal {
+                source_root,
+                page_id,
+            } => self.preview_external(source_root, page_id),
+            UiAction::ImportExternalPage {
+                source_root,
+                page_id,
+            } => self.import_external_page(source_root, page_id),
+            UiAction::AppendImportedLines {
+                source_root,
+                page_id,
+                lines,
+            } => self.append_imported(source_root, page_id, lines),
             UiAction::SubmitCreatePage {
                 parent,
                 template,
@@ -287,7 +363,12 @@ impl Application {
     }
 
     fn delete_map(&mut self, slug: &str) -> Result<()> {
-        if self.session.map.as_ref().is_some_and(|map| map.slug == slug) {
+        if self
+            .session
+            .map
+            .as_ref()
+            .is_some_and(|map| map.slug == slug)
+        {
             self.session.map = None;
             self.open_map_slug = None;
             if self.main_view == MainView::Map {
@@ -300,7 +381,9 @@ impl Application {
     }
 
     fn project_contains(&self, id: Uuid) -> bool {
-        self.project.as_ref().is_some_and(|project| project.contains(id))
+        self.project
+            .as_ref()
+            .is_some_and(|project| project.contains(id))
     }
 
     fn require_project(&mut self) -> Result<&mut Project> {
@@ -313,11 +396,17 @@ impl Application {
 fn set_style(ctx: &Context) {
     let mut style = (*ctx.global_style()).clone();
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(30.0, FontFamily::Proportional)),
+        (
+            TextStyle::Heading,
+            FontId::new(30.0, FontFamily::Proportional),
+        ),
         (TextStyle::Body, FontId::new(18.0, FontFamily::Proportional)),
         (TextStyle::Button, FontId::new(14.0, FontFamily::Monospace)),
         (TextStyle::Small, FontId::new(14.0, FontFamily::Monospace)),
-        (TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace)),
+        (
+            TextStyle::Monospace,
+            FontId::new(14.0, FontFamily::Monospace),
+        ),
     ]
     .into();
     ctx.set_global_style(style);
@@ -336,13 +425,18 @@ impl Application {
         let body = open.body.clone();
         let saved = self.require_project()?.save_page(id, frontmatter, &body)?;
         if let Some(open) = self.session.open.as_mut() {
-            open.mark_saved(saved.frontmatter, saved.body, saved.path);
+            open.mark_saved(saved.frontmatter, saved.body, saved.path, saved.blame);
         }
         Ok(())
     }
 
     fn save_all_floating(&mut self) -> Result<()> {
-        let ids: Vec<Uuid> = self.session.floating.iter().map(|page| page.open.id).collect();
+        let ids: Vec<Uuid> = self
+            .session
+            .floating
+            .iter()
+            .map(|page| page.open.id)
+            .collect();
         for id in ids {
             self.save_floating(id)?;
         }
@@ -368,7 +462,7 @@ impl Application {
             .find(|page| page.open.id == id)
         {
             page.open
-                .mark_saved(saved.frontmatter, saved.body, saved.path);
+                .mark_saved(saved.frontmatter, saved.body, saved.path, saved.blame);
         }
         Ok(())
     }
@@ -392,7 +486,9 @@ impl Application {
             return Ok(());
         }
         let page = self.load_existing(id)?;
-        self.session.floating.push(FloatingPage::from_page(page));
+        let mut floating = FloatingPage::from_page(page);
+        floating.open = self.open_from_open(floating.open);
+        self.session.floating.push(floating);
         Ok(())
     }
 
@@ -422,10 +518,30 @@ impl Application {
     }
 
     fn install_page(&mut self, page: Page) {
-        self.open_page_id = Some(page.frontmatter.id);
+        let open = self.open_from(page);
+        self.open_page_id = Some(open.id);
         self.main_view = MainView::Page;
         self.session.nation_tab = NationTab::Notes;
-        self.session.open = Some(OpenPage::from_page(page));
+        self.session.open = Some(open);
+    }
+
+    fn open_from(&self, page: Page) -> OpenPage {
+        let blame = self
+            .project
+            .as_ref()
+            .map(|project| project.blame.spans(page.frontmatter.id).to_vec())
+            .unwrap_or_default();
+        OpenPage::from_page(page).with_blame(blame)
+    }
+
+    /// Attach the project's blame to a page that was built before the spans were known.
+    fn open_from_open(&self, mut open: OpenPage) -> OpenPage {
+        open.blame = self
+            .project
+            .as_ref()
+            .map(|project| project.blame.spans(open.id).to_vec())
+            .unwrap_or_default();
+        open
     }
 
     fn open_folder(&mut self, relative: &Path) -> Result<()> {
@@ -474,6 +590,8 @@ impl Application {
         self.session.map = None;
         self.open_map_slug = None;
         self.session.floating.clear();
+        self.session.sources.clear();
+        self.session.imports.clear();
         self.session.dialog = Dialog::None;
         self.state = WindowState::Landing;
         self.open_page_id = None;
@@ -489,11 +607,19 @@ impl Application {
         self.set_project(project)
     }
 
-    fn create_project(&mut self, folder: PathBuf, name: String, date: String) -> Result<()> {
+    fn create_project(
+        &mut self,
+        folder: PathBuf,
+        name: String,
+        date: String,
+        author_name: String,
+        author_color: [u8; 3],
+    ) -> Result<()> {
         self.save_open()?;
         self.save_map()?;
         let start = parse_start_date(&date)?;
-        let project = Project::create(&folder, &name, start)?;
+        let author = Author::new(author_name, author_color)?;
+        let project = Project::create(&folder, &name, start, author)?;
         self.session.status = "Project created.".to_owned();
         self.set_project(project)
     }
@@ -511,13 +637,26 @@ impl Application {
         self.session.map = None;
         self.open_map_slug = None;
         self.session.floating.clear();
+        self.session.sources.clear();
+        self.session.imports.clear();
         self.session.dialog = Dialog::None;
         self.main_view = MainView::Page;
         self.open_page_id = None;
         if let Some(id) = root_id {
             self.open_page(id)?;
         }
+        if self.aggregation_active() {
+            self.load_aggregation_sources();
+        }
         Ok(())
+    }
+
+    pub(crate) fn aggregation_active(&self) -> bool {
+        self.state == WindowState::Project
+            && self
+                .aggregations
+                .iter()
+                .any(|item| item.active && same_folder(&item.project_dir, &self.project_dir))
     }
 
     fn create_from_template(
@@ -634,11 +773,16 @@ impl Application {
             let Ok(page) = self.load_existing(id) else {
                 continue;
             };
-            let fresh = OpenPage::from_page(page);
+            let fresh = self.open_from(page);
             if let Some(open) = self.session.open.as_mut().filter(|open| open.id == id) {
                 *open = fresh.clone();
             }
-            if let Some(floating) = self.session.floating.iter_mut().find(|page| page.open.id == id) {
+            if let Some(floating) = self
+                .session
+                .floating
+                .iter_mut()
+                .find(|page| page.open.id == id)
+            {
                 floating.open = fresh;
             }
         }
@@ -654,7 +798,10 @@ impl Application {
             return Ok(());
         };
         let Some(dir) = summary.path.parent().filter(|_| {
-            summary.path.file_name().is_some_and(|name| name == "index.md")
+            summary
+                .path
+                .file_name()
+                .is_some_and(|name| name == "index.md")
         }) else {
             return Ok(());
         };
@@ -662,9 +809,8 @@ impl Application {
             return Ok(());
         }
         let relative = project.relative(dir);
-        self.rename_folder(relative, title.to_owned()).map_err(|err| {
-            MotError::new(format!("Page renamed, but its folder was not: {err}"))
-        })
+        self.rename_folder(relative, title.to_owned())
+            .map_err(|err| MotError::new(format!("Page renamed, but its folder was not: {err}")))
     }
 
     fn rename_folder(&mut self, dir: PathBuf, name: String) -> Result<()> {
@@ -713,6 +859,258 @@ impl Application {
         self.session.status = "Deleted folder.".to_owned();
         Ok(())
     }
+
+    fn toggle_aggregation(&mut self) -> Result<()> {
+        if self.aggregation_active() {
+            self.set_aggregation_active(false);
+            self.session.sources.clear();
+            self.session.imports.clear();
+            return Ok(());
+        }
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.meta.author.is_none())
+        {
+            self.session.dialog = Dialog::SetAuthor {
+                name: String::new(),
+                color: DEFAULT_AUTHOR_COLOR,
+            };
+            return Ok(());
+        }
+        self.set_aggregation_active(true);
+        self.load_aggregation_sources();
+        Ok(())
+    }
+
+    fn submit_author(&mut self, name: String, color: [u8; 3]) -> Result<()> {
+        let author = Author::new(name, color)?;
+        self.require_project()?.set_author(author)?;
+        self.set_aggregation_active(true);
+        self.load_aggregation_sources();
+        self.session.status = "Author saved.".to_owned();
+        Ok(())
+    }
+
+    fn set_aggregation_active(&mut self, active: bool) {
+        let dir = self.project_dir.clone();
+        if let Some(entry) = self
+            .aggregations
+            .iter_mut()
+            .find(|item| same_folder(&item.project_dir, &dir))
+        {
+            entry.active = active;
+            return;
+        }
+        self.aggregations.push(ProjectAggregation {
+            project_dir: dir,
+            active,
+            sources: Vec::new(),
+        });
+    }
+
+    fn aggregation_entry(&mut self) -> &mut ProjectAggregation {
+        let dir = self.project_dir.clone();
+        if let Some(index) = self
+            .aggregations
+            .iter()
+            .position(|item| same_folder(&item.project_dir, &dir))
+        {
+            return &mut self.aggregations[index];
+        }
+        self.aggregations.push(ProjectAggregation {
+            project_dir: dir,
+            active: false,
+            sources: Vec::new(),
+        });
+        self.aggregations
+            .last_mut()
+            .expect("entry was just inserted")
+    }
+
+    fn load_aggregation_sources(&mut self) {
+        let paths = self
+            .aggregations
+            .iter()
+            .find(|item| same_folder(&item.project_dir, &self.project_dir))
+            .map(|item| item.sources.clone())
+            .unwrap_or_default();
+        self.session.sources.clear();
+        let mut errors = Vec::new();
+        for path in paths {
+            match Project::open(&path) {
+                Ok(project) => self.session.sources.push(AggregationSource {
+                    path,
+                    project: Some(project),
+                    error: None,
+                }),
+                Err(err) => {
+                    let message = err.to_string();
+                    errors.push(format!("{} ({message})", path.display()));
+                    self.session.sources.push(AggregationSource {
+                        path,
+                        project: None,
+                        error: Some(message),
+                    });
+                }
+            }
+        }
+        if !errors.is_empty() {
+            self.session.status = format!("Could not open {}", errors.join("; "));
+        }
+    }
+
+    fn add_aggregation_source(&mut self, path: PathBuf) -> Result<()> {
+        let base = self
+            .project
+            .as_ref()
+            .ok_or_else(|| MotError::new("no project is open"))?;
+        if same_folder(&base.root, &path) {
+            return Err(MotError::new("that folder is the open project"));
+        }
+        if self
+            .session
+            .sources
+            .iter()
+            .any(|source| same_folder(&source.path, &path))
+        {
+            return Err(MotError::new("that project is already added"));
+        }
+        let project = Project::open(&path)?;
+        let name = project.meta.name.clone();
+        self.session.sources.push(AggregationSource {
+            path: path.clone(),
+            project: Some(project),
+            error: None,
+        });
+        let entry = self.aggregation_entry();
+        entry.active = true;
+        entry.sources.push(path);
+        self.session.status = format!("Added {name}.");
+        Ok(())
+    }
+
+    fn remove_aggregation_source(&mut self, path: PathBuf) -> Result<()> {
+        self.session
+            .sources
+            .retain(|source| !same_folder(&source.path, &path));
+        self.session
+            .imports
+            .retain(|selection| !same_folder(&selection.source_root, &path));
+        let entry = self.aggregation_entry();
+        entry.sources.retain(|source| !same_folder(source, &path));
+        Ok(())
+    }
+
+    fn imported_project(&self, root: &Path) -> Result<Project> {
+        self.session
+            .sources
+            .iter()
+            .find(|source| same_folder(&source.path, root))
+            .and_then(|source| source.project.clone())
+            .ok_or_else(|| MotError::new("imported project is not open"))
+    }
+
+    fn preview_external(&mut self, source_root: PathBuf, page_id: uuid::Uuid) -> Result<()> {
+        let source = self.imported_project(&source_root)?;
+        let summary = source
+            .summary(page_id)
+            .ok_or_else(|| MotError::new("page is not in the imported project"))?;
+        let relative = source.relative(&summary.path);
+        let page = Page::load(&summary.path)?;
+        let lines = split_lines(&page.body.contents());
+        let count = lines.len();
+        let base_id = self.project.as_ref().and_then(|project| {
+            project
+                .page_by_relative(&relative)
+                .map(|page| page.frontmatter.id)
+        });
+        if let Some(index) = self.session.imports.iter().position(|selection| {
+            selection.page_id == page_id && same_folder(&selection.source_root, &source_root)
+        }) {
+            let existing = self.session.imports.remove(index);
+            self.session.imports.push(existing);
+        } else {
+            self.session.imports.push(ImportSelection {
+                source_root,
+                page_id,
+                relative,
+                lines,
+                checked: vec![false; count],
+            });
+        }
+        // Keep the main pane on the matching base page so the float can sit beside it.
+        if let Some(id) = base_id {
+            let showing = self.main_view == MainView::Page
+                && self.session.open.as_ref().is_some_and(|page| page.id == id);
+            if !showing {
+                self.open_page(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn import_external_page(&mut self, source_root: PathBuf, page_id: uuid::Uuid) -> Result<()> {
+        self.save_open()?;
+        self.save_all_floating()?;
+        let source = self.imported_project(&source_root)?;
+        let id = self.require_project()?.import_page(&source, page_id)?;
+        self.close_import(&source_root, page_id);
+        self.open_page(id)?;
+        self.session.status = "Added page.".to_owned();
+        Ok(())
+    }
+
+    fn append_imported(
+        &mut self,
+        source_root: PathBuf,
+        page_id: uuid::Uuid,
+        lines: Vec<usize>,
+    ) -> Result<()> {
+        self.save_open()?;
+        self.save_all_floating()?;
+        let source = self.imported_project(&source_root)?;
+        let id = self
+            .require_project()?
+            .append_imported_lines(&source, page_id, &lines)?;
+        let showing = self.main_view == MainView::Page
+            && self.session.open.as_ref().is_some_and(|page| page.id == id);
+        if showing {
+            self.reload_buffers(id)?;
+        } else {
+            self.open_page(id)?;
+        }
+        if let Some(selection) = self.session.imports.iter_mut().find(|selection| {
+            selection.page_id == page_id && same_folder(&selection.source_root, &source_root)
+        }) {
+            selection.checked.fill(false);
+        }
+        self.session.status = format!("Appended {} lines.", lines.len());
+        Ok(())
+    }
+
+    fn close_import(&mut self, source_root: &std::path::Path, page_id: uuid::Uuid) {
+        self.session.imports.retain(|selection| {
+            !(selection.page_id == page_id && same_folder(&selection.source_root, source_root))
+        });
+    }
+
+    fn reload_buffers(&mut self, id: uuid::Uuid) -> Result<()> {
+        let page = self.load_existing(id)?;
+        let fresh = self.open_from(page);
+        if let Some(open) = self.session.open.as_mut().filter(|open| open.id == id) {
+            *open = fresh.clone();
+        }
+        if let Some(floating) = self
+            .session
+            .floating
+            .iter_mut()
+            .find(|page| page.open.id == id)
+        {
+            floating.open = fresh;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -752,6 +1150,8 @@ mod tests {
             folder: dir.clone(),
             name: "Campaign".to_owned(),
             date: String::new(),
+            author_name: "Tester".to_owned(),
+            author_color: [120, 120, 120],
         })
         .expect("project");
 
@@ -788,6 +1188,8 @@ mod tests {
             folder: dir.clone(),
             name: "Campaign".to_owned(),
             date: String::new(),
+            author_name: "Tester".to_owned(),
+            author_color: [120, 120, 120],
         })
         .expect("project");
         app.dispatch(UiAction::SubmitCreateFolder {

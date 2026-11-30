@@ -2,15 +2,26 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-use crate::backend::{PageSummary, Project, TemplateKind};
+use crate::backend::{
+    AggregateStatus, BlameFile, BlameMark, MIXED_BLAME_COLOR, PageSummary, Project, TemplateKind,
+};
 use crate::frontend::session::MainView;
 use crate::frontend::{Dialog, ImportMapForm, UiAction};
+
+/// File is not in the base project yet.
+pub(crate) const AGGREGATE_MISSING: egui::Color32 = egui::Color32::from_rgb(70, 150, 90);
+/// The same path exists in both projects, and the page content differs.
+pub(crate) const AGGREGATE_DIFFERENT: egui::Color32 = egui::Color32::from_rgb(196, 140, 50);
+/// Title, structured fields, and body match the base page.
+pub(crate) const AGGREGATE_SAME: egui::Color32 = egui::Color32::from_rgb(150, 150, 150);
 
 #[derive(Debug, Clone)]
 struct TreeNode {
     name: String,
     is_dir: bool,
     page_id: Option<Uuid>,
+    /// Relative path of this node's page file, when it has one.
+    page_rel: Option<PathBuf>,
     create_in: PathBuf,
     folder: PathBuf,
     children: Vec<TreeNode>,
@@ -22,6 +33,7 @@ pub(crate) fn show(
     open_id: Option<Uuid>,
     main_view: MainView,
     active_map: Option<&str>,
+    show_blame: bool,
 ) -> UiAction {
     let mut action = UiAction::None;
     if ui
@@ -38,8 +50,25 @@ pub(crate) fn show(
     let tree = build_tree(project);
     merge(
         action,
-        show_node(ui, &tree, open_id, main_view == MainView::Page, 0),
+        show_node(
+            ui,
+            &tree,
+            &TreeView {
+                open_id,
+                page_view: main_view == MainView::Page,
+                show_blame,
+                blame: &project.blame,
+            },
+            0,
+        ),
     )
+}
+
+struct TreeView<'a> {
+    open_id: Option<Uuid>,
+    page_view: bool,
+    show_blame: bool,
+    blame: &'a BlameFile,
 }
 
 fn maps_section(
@@ -86,67 +115,102 @@ fn label_size(depth: u8) -> f32 {
     }
 }
 
-fn show_node(
-    ui: &mut egui::Ui,
-    node: &TreeNode,
-    open_id: Option<Uuid>,
-    page_view: bool,
-    depth: u8,
-) -> UiAction {
+fn show_node(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8) -> UiAction {
     if node.is_dir {
-        show_dir(ui, node, open_id, page_view, depth)
+        show_dir(ui, node, view, depth)
     } else {
-        show_file(ui, node, open_id, page_view, depth)
+        show_file(ui, node, view, depth)
     }
 }
 
-fn show_dir(
-    ui: &mut egui::Ui,
-    node: &TreeNode,
-    open_id: Option<Uuid>,
-    page_view: bool,
-    depth: u8,
-) -> UiAction {
+fn show_dir(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8) -> UiAction {
     let mut action = UiAction::None;
     let id = ui.id().with(&node.folder);
-    let selected = page_view && node.page_id.is_some() && node.page_id == open_id;
+    let selected = view.page_view && node.page_id.is_some() && node.page_id == view.open_id;
     let mut header_action = UiAction::None;
     let label = egui::RichText::new(&node.name).size(label_size(depth));
     egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
         .show_header(ui, |ui| {
-            let response = ui.selectable_label(selected, label);
-            header_action = menu_action(&response, node);
-            if header_action.is_none() && response.clicked() {
-                header_action = open_node(node);
-            }
+            ui.horizontal(|ui| {
+                blame_swatch(ui, view, node.page_id);
+                let response = ui.selectable_label(selected, label);
+                header_action = menu_action(&response, node);
+                if header_action.is_none() && response.clicked() {
+                    header_action = open_node(node);
+                }
+            });
         })
         .body(|ui| {
             let child_depth = depth.saturating_add(1);
             for child in &node.children {
-                let next = show_node(ui, child, open_id, page_view, child_depth);
+                let next = show_node(ui, child, view, child_depth);
                 action = merge(std::mem::replace(&mut action, UiAction::None), next);
             }
         });
     merge(header_action, action)
 }
 
-fn show_file(
-    ui: &mut egui::Ui,
-    node: &TreeNode,
-    open_id: Option<Uuid>,
-    page_view: bool,
-    depth: u8,
-) -> UiAction {
-    let selected = page_view && node.page_id == open_id;
+fn show_file(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8) -> UiAction {
+    let selected = view.page_view && node.page_id == view.open_id;
     let label = egui::RichText::new(&node.name).size(label_size(depth));
-    let response = ui.selectable_label(selected, label);
-    let menu = menu_action(&response, node);
-    if !menu.is_none() {
-        menu
-    } else if response.clicked() {
-        open_node(node)
-    } else {
-        UiAction::None
+    let mut action = UiAction::None;
+    ui.horizontal(|ui| {
+        blame_swatch(ui, view, node.page_id);
+        let response = ui.selectable_label(selected, label);
+        action = menu_action(&response, node);
+        if action.is_none() && response.clicked() {
+            action = open_node(node);
+        }
+    });
+    action
+}
+
+fn blame_swatch(ui: &mut egui::Ui, view: &TreeView<'_>, page_id: Option<Uuid>) {
+    if !view.show_blame {
+        return;
+    }
+    let mark = page_id
+        .map(|id| view.blame.mark(id))
+        .unwrap_or(BlameMark::None);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    let (color, tip) = match &mark {
+        BlameMark::One(author) => (
+            Some(egui::Color32::from_rgb(
+                author.rgb()[0],
+                author.rgb()[1],
+                author.rgb()[2],
+            )),
+            Some(author.name.clone()),
+        ),
+        BlameMark::Mixed => {
+            let names = page_id
+                .map(|id| view.blame.page_authors(id))
+                .unwrap_or_default();
+            let tip = if names.is_empty() {
+                "Several authors".to_owned()
+            } else {
+                names
+                    .into_iter()
+                    .map(|author| author.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            (
+                Some(egui::Color32::from_rgb(
+                    MIXED_BLAME_COLOR[0],
+                    MIXED_BLAME_COLOR[1],
+                    MIXED_BLAME_COLOR[2],
+                )),
+                Some(tip),
+            )
+        }
+        BlameMark::None => (None, None),
+    };
+    if let Some(color) = color {
+        ui.painter().rect_filled(rect, 2.0, color);
+    }
+    if let Some(tip) = tip {
+        response.on_hover_text(tip);
     }
 }
 
@@ -251,6 +315,7 @@ fn build_tree(project: &Project) -> TreeNode {
         name: project.meta.name.clone(),
         is_dir: true,
         page_id: None,
+        page_rel: None,
         create_in: PathBuf::new(),
         folder: PathBuf::new(),
         children: Vec::new(),
@@ -267,31 +332,33 @@ fn insert(node: &mut TreeNode, relative: &Path, page: &PageSummary) {
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
         .collect();
-    insert_comps(node, &comps, page);
+    insert_comps(node, &comps, page, relative);
 }
 
-fn insert_comps(node: &mut TreeNode, comps: &[String], page: &PageSummary) {
+fn insert_comps(node: &mut TreeNode, comps: &[String], page: &PageSummary, relative: &Path) {
     let Some((head, tail)) = comps.split_first() else {
         return;
     };
     if tail.is_empty() {
-        attach_file(node, head, page);
+        attach_file(node, head, page, relative);
         return;
     }
     let child_folder = node.folder.join(head);
     let index = dir_child(node, head, &child_folder);
-    insert_comps(&mut node.children[index], tail, page);
+    insert_comps(&mut node.children[index], tail, page, relative);
 }
 
-fn attach_file(node: &mut TreeNode, name: &str, page: &PageSummary) {
+fn attach_file(node: &mut TreeNode, name: &str, page: &PageSummary, relative: &Path) {
     if name == "index.md" {
         node.page_id = Some(page.frontmatter.id);
+        node.page_rel = Some(relative.to_path_buf());
         return;
     }
     node.children.push(TreeNode {
         name: page.frontmatter.title.clone(),
         is_dir: false,
         page_id: Some(page.frontmatter.id),
+        page_rel: Some(relative.to_path_buf()),
         create_in: node.folder.clone(),
         folder: PathBuf::new(),
         children: Vec::new(),
@@ -310,6 +377,7 @@ fn dir_child(node: &mut TreeNode, name: &str, folder: &Path) -> usize {
         name: name.to_owned(),
         is_dir: true,
         page_id: None,
+        page_rel: None,
         create_in: folder.to_path_buf(),
         folder: folder.to_path_buf(),
         children: Vec::new(),
@@ -327,4 +395,150 @@ fn sort_tree(node: &mut TreeNode) {
     for child in &mut node.children {
         sort_tree(child);
     }
+}
+
+/// Read-only tree of an imported project. Rows are green when the base project
+/// has no file at that path, amber when the page differs, and gray when it matches.
+pub(crate) fn show_external(ui: &mut egui::Ui, source: &Project, base: &Project) -> UiAction {
+    let tree = build_tree(source);
+    show_external_node(ui, &tree, source, base, 0)
+}
+
+fn show_external_node(
+    ui: &mut egui::Ui,
+    node: &TreeNode,
+    source: &Project,
+    base: &Project,
+    depth: u8,
+) -> UiAction {
+    if node.is_dir {
+        show_external_dir(ui, node, source, base, depth)
+    } else {
+        show_external_file(ui, node, source, base, depth)
+    }
+}
+
+fn external_label(
+    node: &TreeNode,
+    source: &Project,
+    base: &Project,
+    depth: u8,
+) -> egui::RichText {
+    let mut label = egui::RichText::new(&node.name).size(label_size(depth));
+    if let Some(relative) = &node.page_rel {
+        let color = match base.aggregate_status(source, relative) {
+            AggregateStatus::Missing => AGGREGATE_MISSING,
+            AggregateStatus::Different => AGGREGATE_DIFFERENT,
+            AggregateStatus::Same => AGGREGATE_SAME,
+        };
+        label = label.color(color);
+    }
+    label
+}
+
+fn show_external_dir(
+    ui: &mut egui::Ui,
+    node: &TreeNode,
+    source: &Project,
+    base: &Project,
+    depth: u8,
+) -> UiAction {
+    let mut action = UiAction::None;
+    let id = ui.id().with(&source.root).with(&node.folder);
+    let mut header_action = UiAction::None;
+    let label = external_label(node, source, base, depth);
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+        .show_header(ui, |ui| {
+            ui.horizontal(|ui| {
+                if depth == 0
+                    && let Some(author) = &source.meta.author
+                {
+                    color_swatch(ui, author.rgb(), &author.name);
+                }
+                let response = ui.selectable_label(false, label);
+                header_action = external_menu(&response, node, source, base, depth == 0);
+                if header_action.is_none() && response.clicked() {
+                    header_action = preview_node(node, &source.root);
+                }
+            });
+        })
+        .body(|ui| {
+            let child_depth = depth.saturating_add(1);
+            for child in &node.children {
+                let next = show_external_node(ui, child, source, base, child_depth);
+                action = merge(std::mem::replace(&mut action, UiAction::None), next);
+            }
+        });
+    merge(header_action, action)
+}
+
+fn show_external_file(
+    ui: &mut egui::Ui,
+    node: &TreeNode,
+    source: &Project,
+    base: &Project,
+    depth: u8,
+) -> UiAction {
+    let label = external_label(node, source, base, depth);
+    let response = ui.selectable_label(false, label);
+    let mut action = external_menu(&response, node, source, base, false);
+    if action.is_none() && response.clicked() {
+        action = preview_node(node, &source.root);
+    }
+    action
+}
+
+fn preview_node(node: &TreeNode, source_root: &Path) -> UiAction {
+    let Some(page_id) = node.page_id else {
+        return UiAction::None;
+    };
+    UiAction::PreviewExternal {
+        source_root: source_root.to_path_buf(),
+        page_id,
+    }
+}
+
+fn external_menu(
+    response: &egui::Response,
+    node: &TreeNode,
+    source: &Project,
+    base: &Project,
+    is_root: bool,
+) -> UiAction {
+    let mut action = UiAction::None;
+    response.context_menu(|ui| {
+        if let Some(page_id) = node.page_id {
+            let exists = node
+                .page_rel
+                .as_ref()
+                .is_some_and(|relative| base.has_relative(relative));
+            if exists {
+                if ui.button("Choose lines").clicked() {
+                    action = UiAction::PreviewExternal {
+                        source_root: source.root.clone(),
+                        page_id,
+                    };
+                }
+            } else if ui.button("Add to project").clicked() {
+                action = UiAction::ImportExternalPage {
+                    source_root: source.root.clone(),
+                    page_id,
+                };
+            }
+        }
+        if is_root && ui.button("Remove project").clicked() {
+            action = UiAction::RemoveAggregationSource(source.root.clone());
+        }
+    });
+    action
+}
+
+fn color_swatch(ui: &mut egui::Ui, color: [u8; 3], name: &str) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        2.0,
+        egui::Color32::from_rgb(color[0], color[1], color[2]),
+    );
+    response.on_hover_text(name);
 }

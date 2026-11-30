@@ -1,10 +1,15 @@
 use crate::backend::Project;
+use crate::frontend::UiAction;
 use crate::frontend::editor;
 use crate::frontend::session::FloatingPage;
-use crate::frontend::UiAction;
 
 /// Draw every floating page window. Closed windows emit [`UiAction::CloseFloating`].
-pub(crate) fn show(ui: &mut egui::Ui, project: &Project, floating: &mut [FloatingPage]) -> Vec<UiAction> {
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    project: &Project,
+    floating: &mut [FloatingPage],
+    show_blame: bool,
+) -> Vec<UiAction> {
     let mut actions = Vec::new();
     for page in floating.iter_mut() {
         if !page.visible {
@@ -34,6 +39,7 @@ pub(crate) fn show(ui: &mut egui::Ui, project: &Project, floating: &mut [Floatin
                     &mut page.nation_tab,
                     &mut page.cache,
                     &mut page.live_markdown,
+                    show_blame,
                 );
                 if !matches!(action, UiAction::None) {
                     actions.push(action);

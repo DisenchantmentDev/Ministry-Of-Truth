@@ -1,3 +1,4 @@
+mod blame;
 mod buffers;
 mod conflict;
 mod error;
@@ -12,6 +13,12 @@ mod project;
 mod templates;
 mod timeline;
 
+#[cfg(test)]
+pub(crate) use blame::test_author;
+pub(crate) use blame::{
+    assign_lines, line_index_at, same_folder, split_lines, Author, BlameFile, BlameMark, BlameSpan,
+    DEFAULT_AUTHOR_COLOR, MIXED_BLAME_COLOR,
+};
 pub(crate) use buffers::TextBuf;
 pub(crate) use error::{MotError, Result};
 pub(crate) use event::EventType;
@@ -25,7 +32,8 @@ pub(crate) use map::{
 pub(crate) use nation::{derived_color, NationMeta, Relation, Stance};
 pub(crate) use page::{parse_document, Frontmatter, Page, PageData, PageKind};
 pub(crate) use project::{
-    parse_start_date, NationInfo, PageSummary, Project, ProjectMeta, SavedPage, EVENTS_DIR,
+    parse_start_date, AggregateStatus, NationInfo, PageSummary, Project, ProjectMeta, SavedPage,
+    EVENTS_DIR,
 };
 pub(crate) use templates::{instantiate, TemplateKind};
 pub(crate) use timeline::{

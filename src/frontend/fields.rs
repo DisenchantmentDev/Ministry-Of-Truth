@@ -211,6 +211,25 @@ pub(crate) fn optional_link(
     }
 }
 
+/// An optional day with no time of day.
+pub(crate) fn optional_day(ui: &mut egui::Ui, label: &str, day: &mut Option<i32>) {
+    let mut has_day = day.is_some();
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut has_day, label).changed() {
+            if has_day {
+                if day.is_none() {
+                    *day = Some(1);
+                }
+            } else {
+                *day = None;
+            }
+        }
+        if let Some(day_value) = day.as_mut() {
+            ui.add(egui::DragValue::new(day_value));
+        }
+    });
+}
+
 /// An optional day, plus an optional time of day once a day is set.
 ///
 /// `time` is minutes into the day's session: 0:00 is the start of the day and

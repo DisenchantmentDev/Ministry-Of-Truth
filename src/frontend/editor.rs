@@ -82,7 +82,13 @@ fn page_contents(
         };
     }
     ui.add_space(4.0);
-    if !matches!(open.frontmatter.data, PageData::Note) {
+    // Folder notes have no structured fields. The project root note holds
+    // campaign-wide settings such as the current day.
+    let show_fields = match &open.frontmatter.data {
+        PageData::Note(_) => project.is_root_page(&open.path),
+        _ => true,
+    };
+    if show_fields {
         let fields = egui::Frame::group(ui.style())
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -118,7 +124,17 @@ fn page_contents(
 fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction {
     let id = open.frontmatter.id;
     match &mut open.frontmatter.data {
-        PageData::Note => UiAction::None,
+        PageData::Note(meta) => {
+            fields::optional_day(ui, "Current day", &mut meta.current_day);
+            ui.label(
+                egui::RichText::new(
+                    "Timeline entries after this day are shown as planned.",
+                )
+                .small()
+                .weak(),
+            );
+            UiAction::None
+        }
         PageData::Nation(meta) => {
             let leaders = fields::string_list(
                 ui,

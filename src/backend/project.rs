@@ -174,6 +174,26 @@ impl Project {
         &self.pages
     }
 
+    /// The project root note (`index.md` at the project folder).
+    pub(crate) fn root_page(&self) -> Option<&PageSummary> {
+        let root = self.root.join("index.md");
+        self.pages.iter().find(|page| page.path == root)
+    }
+
+    /// Whether `path` is the project root note.
+    pub(crate) fn is_root_page(&self, path: &Path) -> bool {
+        path == self.root.join("index.md")
+    }
+
+    /// Campaign day stored on the root note. Entries after this are planned.
+    pub(crate) fn current_day(&self) -> Option<i32> {
+        let page = self.root_page()?;
+        match &page.frontmatter.data {
+            PageData::Note(meta) => meta.current_day,
+            _ => None,
+        }
+    }
+
     /// Every nation page, sorted by title.
     pub(crate) fn nations(&self) -> Vec<NationInfo> {
         let mut nations: Vec<NationInfo> = self
@@ -361,6 +381,12 @@ impl Project {
                 .ok_or_else(|| MotError::new("page is not in the project"))?;
             (summary.frontmatter.title.clone(), summary.path.clone())
         };
+        // Project settings belong on the root note only.
+        if !self.is_root_page(&old_path)
+            && let Some(note) = frontmatter.note_mut()
+        {
+            note.current_day = None;
+        }
         if frontmatter.title.is_empty() {
             return Err(MotError::new("title cannot be empty"));
         }
@@ -1099,6 +1125,45 @@ mod tests {
         let project = Project::open(&dir.0).expect("open");
         assert!(project.meta.author.is_none());
         assert_eq!(project.meta.name, "Old");
+        assert_eq!(project.current_day(), None);
+    }
+
+    #[test]
+    fn current_day_lives_on_the_root_note() {
+        let dir = TempDir::new();
+        let mut project = Project::create(&dir.0, "Campaign", None, crate::backend::test_author())
+            .expect("create");
+        assert_eq!(project.current_day(), None);
+        let root = project.root_page().expect("root").frontmatter.id;
+        let loaded = project.load_page(root).expect("load");
+        let mut frontmatter = loaded.frontmatter.clone();
+        frontmatter.note_mut().expect("note").current_day = Some(7);
+        project
+            .save_page(root, frontmatter, &loaded.body.contents())
+            .expect("save");
+        assert_eq!(project.current_day(), Some(7));
+
+        // Folder notes cannot keep a current day.
+        let folder = project
+            .create_folder(std::path::Path::new(""), "Side")
+            .expect("folder");
+        let folder_page = project.load_page(folder).expect("folder page");
+        let mut side = folder_page.frontmatter.clone();
+        side.note_mut().expect("note").current_day = Some(99);
+        project
+            .save_page(folder, side, &folder_page.body.contents())
+            .expect("save folder");
+        assert_eq!(
+            project
+                .load_page(folder)
+                .expect("reload")
+                .frontmatter
+                .note_mut()
+                .expect("note")
+                .current_day,
+            None
+        );
+        assert_eq!(project.current_day(), Some(7));
     }
 
     #[test]

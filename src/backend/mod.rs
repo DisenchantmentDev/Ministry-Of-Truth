@@ -37,6 +37,6 @@ pub(crate) use project::{
 };
 pub(crate) use templates::{instantiate, TemplateKind};
 pub(crate) use timeline::{
-    collect_timeline, format_time, layout_timeline, ConflictSpan, TimePoint, TimelineEntry,
+    collect_timeline, format_time, is_planned, layout_timeline, ConflictSpan, TimePoint, TimelineEntry,
     TimelineKind, TimelineLayout, TimelineRow,
 };

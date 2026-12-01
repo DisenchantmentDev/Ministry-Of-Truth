@@ -53,7 +53,7 @@ pub(crate) fn rewrite_wiki_links(text: &str, old: &str, new: &str) -> String {
 /// Update structured title references. The page title itself is left alone.
 pub(crate) fn rewrite_title_fields(frontmatter: &mut Frontmatter, old: &str, new: &str) {
     match &mut frontmatter.data {
-        PageData::Note => {}
+        PageData::Note(_) => {}
         PageData::Nation(meta) => {
             rewrite_list(&mut meta.leaders, old, new);
             for relation in &mut meta.relations {

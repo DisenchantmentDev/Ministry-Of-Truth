@@ -36,10 +36,17 @@ impl PageKind {
     }
 }
 
+/// Fields on a plain note. Project-wide settings live on the root `index.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NoteMeta {
+    /// Day the campaign is on. Meaningful only on the project root note.
+    pub current_day: Option<i32>,
+}
+
 /// Kind-specific frontmatter payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageData {
-    Note,
+    Note(NoteMeta),
     Nation(NationMeta),
     Player(PlayerMeta),
     Event(EventMeta),
@@ -50,7 +57,7 @@ pub enum PageData {
 impl PageData {
     pub(crate) fn kind(&self) -> PageKind {
         match self {
-            Self::Note => PageKind::Note,
+            Self::Note(_) => PageKind::Note,
             Self::Nation(_) => PageKind::Nation,
             Self::Player(_) => PageKind::Player,
             Self::Event(_) => PageKind::Event,
@@ -70,7 +77,7 @@ pub struct Frontmatter {
 
 impl Frontmatter {
     pub(crate) fn note(title: String) -> Self {
-        Self::new(title, PageData::Note)
+        Self::new(title, PageData::Note(NoteMeta::default()))
     }
 
     pub(crate) fn nation(title: String) -> Self {
@@ -103,6 +110,13 @@ impl Frontmatter {
 
     pub(crate) fn kind(&self) -> PageKind {
         self.data.kind()
+    }
+
+    pub(crate) fn note_mut(&mut self) -> Option<&mut NoteMeta> {
+        match &mut self.data {
+            PageData::Note(meta) => Some(meta),
+            _ => None,
+        }
     }
 
     pub(crate) fn nation_mut(&mut self) -> Option<&mut NationMeta> {
@@ -145,7 +159,7 @@ impl Frontmatter {
     pub(crate) fn normalize(&mut self) {
         self.title = self.title.trim().to_owned();
         match &mut self.data {
-            PageData::Note => {}
+            PageData::Note(_) => {}
             PageData::Nation(meta) => {
                 drop_orphan_time(meta.founded, &mut meta.founded_time);
                 meta.location = meta.location.trim().to_owned();
@@ -257,6 +271,9 @@ struct StoredFrontmatter {
     day: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time: Option<u32>,
+    /// Project current day. Written only on the root note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_day: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_type: Option<EventType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +312,7 @@ impl StoredFrontmatter {
             death_time: None,
             day: None,
             time: None,
+            current_day: None,
             event_type: None,
             nations: Vec::new(),
             participants: Vec::new(),
@@ -306,7 +324,9 @@ impl StoredFrontmatter {
             end_time: None,
         };
         match &frontmatter.data {
-            PageData::Note => {}
+            PageData::Note(meta) => {
+                stored.current_day = meta.current_day;
+            }
             PageData::Nation(meta) => {
                 stored.leaders.clone_from(&meta.leaders);
                 stored.location.clone_from(&meta.location);
@@ -346,7 +366,9 @@ impl StoredFrontmatter {
 
     fn into_frontmatter(self) -> Frontmatter {
         let data = match self.kind {
-            PageKind::Note => PageData::Note,
+            PageKind::Note => PageData::Note(NoteMeta {
+                current_day: self.current_day,
+            }),
             PageKind::Nation => PageData::Nation(NationMeta {
                 leaders: self.leaders,
                 location: self.location,
@@ -497,6 +519,10 @@ mod tests {
             meta.individuals = vec!["Brutus".to_owned()];
         }
         assert_round_trip(&conflict, "Tense.\n");
+
+        let mut note = Frontmatter::note("Campaign".to_owned());
+        note.note_mut().expect("note").current_day = Some(12);
+        assert_round_trip(&note, "Overview.\n");
     }
 
     #[test]

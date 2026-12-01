@@ -2,8 +2,8 @@ use chrono::{Days, NaiveDate};
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, vec2};
 
 use crate::backend::{
-    collect_timeline, derived_color, format_time, layout_timeline, ConflictSpan, Project,
-    TimePoint, TimelineEntry, TimelineKind, TimelineLayout, TimelineRow,
+    collect_timeline, derived_color, format_time, is_planned, layout_timeline, ConflictSpan,
+    Project, TimePoint, TimelineEntry, TimelineKind, TimelineLayout, TimelineRow,
 };
 use crate::frontend::layout::{centered_column, CONTENT_WIDTH};
 use crate::frontend::UiAction;
@@ -24,10 +24,15 @@ const AXIS_PADDING: f32 = 16.0;
 const DOT_RADIUS: f32 = 5.0;
 /// Length over which an open-ended conflict bar fades out.
 const FADE_LENGTH: f32 = 28.0;
+/// How much of its color a planned (not yet happened) item keeps.
+const PLANNED_STRENGTH: f32 = 0.45;
+/// Dash and gap lengths for planned outlines.
+const DASH: f32 = 4.0;
+const DASH_GAP: f32 = 4.0;
 
 pub(crate) fn show(ui: &mut egui::Ui, project: &Project) -> UiAction {
     let entries = collect_timeline(project.pages().iter().map(|page| &page.frontmatter));
-    let layout = layout_timeline(entries);
+    let layout = layout_timeline(entries, project.current_day());
     egui::ScrollArea::vertical()
         .id_salt("timeline_scroll")
         .auto_shrink([false, false])
@@ -39,20 +44,28 @@ pub(crate) fn show(ui: &mut egui::Ui, project: &Project) -> UiAction {
 
 fn body(ui: &mut egui::Ui, project: &Project, layout: &TimelineLayout) -> UiAction {
     ui.heading(format!("Timeline — {}", project.meta.name));
-    if let Some(date) = project.meta.start_date {
-        ui.label(egui::RichText::new(format!("Day 1 is {date}")).weak());
+    let start_date = project.meta.start_date;
+    let current_day = project.current_day();
+    let mut notes = Vec::new();
+    if let Some(date) = start_date {
+        notes.push(format!("Day 1 is {date}"));
+    }
+    if let Some(day) = current_day {
+        notes.push(format!("Current day: {}", format_day(start_date, Some(day))));
+    }
+    if !notes.is_empty() {
+        ui.label(egui::RichText::new(notes.join("  ·  ")).weak());
     }
     ui.separator();
     if layout.entries.is_empty() {
         ui.label(egui::RichText::new("No timeline entries yet.").weak());
         return UiAction::None;
     }
-    let start_date = project.meta.start_date;
     let geometry = Geometry::new(ui, layout);
     let mut action = UiAction::None;
     paint_axis(ui, &geometry, layout);
     paint_spans(ui, &geometry, layout, start_date, &mut action);
-    paint_rows(ui, &geometry, layout, start_date, &mut action);
+    paint_rows(ui, &geometry, layout, start_date, current_day, &mut action);
     action
 }
 
@@ -66,6 +79,8 @@ struct Geometry {
     lanes_left: f32,
     axis_x: f32,
     label_left: f32,
+    /// Vertical position where planned content starts, if anything is planned.
+    planned_top: Option<f32>,
 }
 
 impl Geometry {
@@ -90,6 +105,7 @@ impl Geometry {
         let lanes_left = canvas.left() + GUTTER_WIDTH;
         let lanes_width = layout.lane_count as f32 * LANE_WIDTH;
         let axis_x = lanes_left + lanes_width + AXIS_PADDING;
+        let planned_top = layout.planned_row.map(|row| canvas.top() + tops[row]);
         Self {
             canvas,
             tops,
@@ -97,6 +113,7 @@ impl Geometry {
             lanes_left,
             axis_x,
             label_left: axis_x + AXIS_PADDING,
+            planned_top,
         }
     }
 
@@ -143,7 +160,11 @@ fn paint_axis(ui: &egui::Ui, geometry: &Geometry, layout: &TimelineLayout) {
         }
         let from = Pos2::new(geometry.axis_x, rect.top());
         let to = Pos2::new(geometry.axis_x, rect.bottom());
-        if matches!(row, TimelineRow::Gap(_)) {
+        let planned = layout.planned_row.is_some_and(|first| index >= first);
+        if planned {
+            let faded = Stroke::new(stroke.width, stroke.color.gamma_multiply(PLANNED_STRENGTH + 0.2));
+            painter.extend(Shape::dashed_line(&[from, to], faded, DASH, DASH_GAP));
+        } else if matches!(row, TimelineRow::Gap(_)) {
             painter.extend(Shape::dashed_line(&[from, to], stroke, 4.0, 5.0));
         } else {
             painter.line_segment([from, to], stroke);
@@ -166,7 +187,14 @@ fn paint_spans(
             continue;
         }
         let color = conflict_color(span.page_id);
-        paint_bar(&painter, bar, color, span);
+        // Above the current day the bar is drawn as normal; below it, as planned.
+        let (done, planned) = split_clip(clip, geometry.planned_top);
+        if let Some(done) = done {
+            paint_bar(&painter.with_clip_rect(done), bar, color, span, false);
+        }
+        if let Some(planned) = planned {
+            paint_bar(&painter.with_clip_rect(planned), bar, color, span, true);
+        }
         let response = ui
             .interact(bar, ui.id().with(("timeline_span", index)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -195,9 +223,33 @@ fn span_rect(geometry: &Geometry, span: &ConflictSpan) -> Rect {
     )
 }
 
-/// Draw the bar. Open ends fade out to show the conflict carries on.
-fn paint_bar(painter: &egui::Painter, bar: Rect, color: Color32, span: &ConflictSpan) {
-    let fill = color.gamma_multiply(0.75);
+/// Split `clip` at `boundary` into the part above (done) and below (planned).
+/// Without a boundary everything is done. Empty parts are `None`.
+fn split_clip(clip: Rect, boundary: Option<f32>) -> (Option<Rect>, Option<Rect>) {
+    let Some(boundary) = boundary else {
+        return (Some(clip), None);
+    };
+    let part = |min_y: f32, max_y: f32| {
+        let rect = Rect::from_min_max(
+            Pos2::new(clip.min.x, min_y.max(clip.min.y)),
+            Pos2::new(clip.max.x, max_y.min(clip.max.y)),
+        );
+        (rect.height() > 0.0 && rect.width() > 0.0).then_some(rect)
+    };
+    (part(f32::MIN, boundary), part(boundary, f32::MAX))
+}
+
+/// Draw the bar. Open ends fade out to show the conflict carries on. A planned
+/// bar is translucent with a dashed outline instead of a solid fill.
+fn paint_bar(
+    painter: &egui::Painter,
+    bar: Rect,
+    color: Color32,
+    span: &ConflictSpan,
+    planned: bool,
+) {
+    let strength = if planned { PLANNED_STRENGTH * 0.5 } else { 0.75 };
+    let fill = color.gamma_multiply(strength);
     let fade = FADE_LENGTH.min(bar.height() / 2.0);
     let mut solid = bar;
     if span.open_start {
@@ -221,6 +273,24 @@ fn paint_bar(painter: &egui::Painter, bar: Rect, color: Color32, span: &Conflict
     if span.open_end {
         let rect = Rect::from_min_max(Pos2::new(bar.min.x, bar.max.y - fade), bar.max);
         painter.add(fade_mesh(rect, fill, Color32::TRANSPARENT));
+    }
+    if planned {
+        let stroke = Stroke::new(1.5, color.gamma_multiply(0.8));
+        let sides = [
+            [solid.left_top(), solid.left_bottom()],
+            [solid.right_top(), solid.right_bottom()],
+        ];
+        for side in sides {
+            painter.extend(Shape::dashed_line(&side, stroke, DASH, DASH_GAP));
+        }
+        if !span.open_start {
+            let edge = [solid.left_top(), solid.right_top()];
+            painter.extend(Shape::dashed_line(&edge, stroke, DASH, DASH_GAP));
+        }
+        if !span.open_end {
+            let edge = [solid.left_bottom(), solid.right_bottom()];
+            painter.extend(Shape::dashed_line(&edge, stroke, DASH, DASH_GAP));
+        }
     }
 }
 
@@ -259,6 +329,7 @@ fn paint_rows(
     geometry: &Geometry,
     layout: &TimelineLayout,
     start_date: Option<NaiveDate>,
+    current_day: Option<i32>,
     action: &mut UiAction,
 ) {
     let clip = ui.clip_rect();
@@ -271,13 +342,17 @@ fn paint_rows(
         match *row {
             TimelineRow::DayHeader(day) => {
                 let text = format_day(start_date, Some(day));
-                paint_heading(ui, &painter, geometry, rect, &text, true);
+                let planned = is_planned(Some(day), current_day);
+                if layout.planned_row == Some(index) {
+                    paint_planned_divider(ui, &painter, geometry, rect);
+                }
+                paint_heading(ui, &painter, geometry, rect, &text, true, planned);
             }
             TimelineRow::PreEventHeader => {
-                paint_heading(ui, &painter, geometry, rect, "Pre event", true);
+                paint_heading(ui, &painter, geometry, rect, "Pre event", true, false);
             }
             TimelineRow::UndatedHeader => {
-                paint_heading(ui, &painter, geometry, rect, "Undated", false);
+                paint_heading(ui, &painter, geometry, rect, "Undated", false, false);
             }
             TimelineRow::Gap(days) => {
                 let text = format!("{days} days later");
@@ -291,10 +366,32 @@ fn paint_rows(
             }
             TimelineRow::Entry(entry_index) => {
                 let entry = &layout.entries[entry_index];
-                paint_entry(ui, &painter, geometry, rect, entry, entry_index, action);
+                let planned = is_planned(entry.day, current_day);
+                paint_entry(ui, &painter, geometry, rect, entry, entry_index, planned, action);
             }
         }
     }
+}
+
+/// A dashed line and label across the top of the first planned day.
+fn paint_planned_divider(ui: &egui::Ui, painter: &egui::Painter, geometry: &Geometry, rect: Rect) {
+    let y = rect.top() + 7.0;
+    let color = ui.visuals().weak_text_color();
+    painter.text(
+        Pos2::new(geometry.label_left, y),
+        Align2::LEFT_CENTER,
+        "Planned",
+        FontId::proportional(11.0),
+        color,
+    );
+    let from = Pos2::new(geometry.label_left + 52.0, y);
+    let to = Pos2::new(rect.right(), y);
+    painter.extend(Shape::dashed_line(
+        &[from, to],
+        Stroke::new(1.0, color.gamma_multiply(0.6)),
+        DASH,
+        DASH_GAP,
+    ));
 }
 
 fn paint_heading(
@@ -304,22 +401,54 @@ fn paint_heading(
     rect: Rect,
     text: &str,
     marker: bool,
+    planned: bool,
 ) {
     let y = rect.bottom() - HEADER_HEIGHT / 2.0 + 6.0;
+    let fade = if planned { PLANNED_STRENGTH + 0.2 } else { 1.0 };
     if marker {
         let center = Pos2::new(geometry.axis_x, y);
-        painter.circle_filled(center, DOT_RADIUS + 2.0, ui.visuals().text_color());
-        painter.circle_filled(center, DOT_RADIUS - 2.0, ui.visuals().extreme_bg_color);
+        let ring = ui.visuals().text_color().gamma_multiply(fade);
+        if planned {
+            painter.extend(dashed_circle(center, DOT_RADIUS + 1.0, Stroke::new(2.0, ring)));
+        } else {
+            painter.circle_filled(center, DOT_RADIUS + 2.0, ring);
+            painter.circle_filled(center, DOT_RADIUS - 2.0, ui.visuals().extreme_bg_color);
+        }
     }
     painter.text(
         Pos2::new(geometry.label_left, y),
         Align2::LEFT_CENTER,
         text,
         FontId::proportional(18.0),
-        ui.visuals().strong_text_color(),
+        ui.visuals().strong_text_color().gamma_multiply(fade),
     );
 }
 
+/// A circle outline made of dashes.
+fn dashed_circle(center: Pos2, radius: f32, stroke: Stroke) -> Vec<Shape> {
+    const STEPS: usize = 24;
+    let points: Vec<Pos2> = (0..=STEPS)
+        .map(|step| {
+            let angle = step as f32 / STEPS as f32 * std::f32::consts::TAU;
+            center + radius * vec2(angle.cos(), angle.sin())
+        })
+        .collect();
+    Shape::dashed_line(&points, stroke, 2.5, 2.5)
+}
+
+/// A rectangle outline made of dashes.
+fn dashed_rect(rect: Rect, stroke: Stroke) -> Vec<Shape> {
+    let points = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    Shape::dashed_line(&points, stroke, DASH, DASH_GAP)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_entry(
     ui: &egui::Ui,
     painter: &egui::Painter,
@@ -327,30 +456,40 @@ fn paint_entry(
     rect: Rect,
     entry: &TimelineEntry,
     entry_index: usize,
+    planned: bool,
     action: &mut UiAction,
 ) {
     let center_y = rect.center().y;
+    // Planned entries keep only part of their color and trade solid shapes for dashed ones.
+    let fade = if planned { PLANNED_STRENGTH } else { 1.0 };
+    let visuals = ui.visuals();
+    let text_color = visuals.text_color().gamma_multiply(if planned { 0.65 } else { 1.0 });
+    let weak_color = visuals.weak_text_color().gamma_multiply(if planned { 0.8 } else { 1.0 });
     if let Some(time) = entry.time {
         painter.text(
             Pos2::new(geometry.lanes_left - 8.0, center_y),
             Align2::RIGHT_CENTER,
             format_time(time),
             FontId::monospace(12.0),
-            ui.visuals().weak_text_color(),
+            weak_color,
         );
     }
 
-    let color = kind_color(entry.kind, entry);
+    let color = kind_color(entry.kind, entry).gamma_multiply(fade);
     let dot = Pos2::new(geometry.axis_x, center_y);
-    if entry.day.is_some() {
-        painter.circle_filled(dot, DOT_RADIUS, color);
+    let connector = [dot, Pos2::new(geometry.label_left - 4.0, center_y)];
+    let connector_stroke = Stroke::new(1.0, color.gamma_multiply(0.6));
+    if planned {
+        painter.extend(dashed_circle(dot, DOT_RADIUS, Stroke::new(2.0, color)));
+        painter.extend(Shape::dashed_line(&connector, connector_stroke, 3.0, 3.0));
     } else {
-        painter.circle_stroke(dot, DOT_RADIUS, Stroke::new(2.0, color));
+        if entry.day.is_some() {
+            painter.circle_filled(dot, DOT_RADIUS, color);
+        } else {
+            painter.circle_stroke(dot, DOT_RADIUS, Stroke::new(2.0, color));
+        }
+        painter.line_segment(connector, connector_stroke);
     }
-    painter.line_segment(
-        [dot, Pos2::new(geometry.label_left - 4.0, center_y)],
-        Stroke::new(1.0, color.gamma_multiply(0.6)),
-    );
 
     let card = Rect::from_min_max(
         Pos2::new(geometry.label_left, rect.top() + 2.0),
@@ -359,42 +498,47 @@ fn paint_entry(
     let response = ui
         .interact(card, ui.id().with(("timeline_entry", entry_index)), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let visuals = ui.visuals();
-    let fill = if response.hovered() {
-        visuals.widgets.hovered.bg_fill
+    if planned {
+        if response.hovered() {
+            painter.rect_filled(card, 5, visuals.widgets.hovered.bg_fill.gamma_multiply(0.5));
+        }
+        painter.extend(dashed_rect(card, Stroke::new(1.0, color.gamma_multiply(1.4))));
+        let accent = [card.left_top(), card.left_bottom()];
+        painter.extend(Shape::dashed_line(&accent, Stroke::new(3.0, color), 4.0, 3.0));
     } else {
-        visuals.widgets.noninteractive.weak_bg_fill
-    };
-    painter.rect_filled(card, 5, fill);
-    painter.rect_filled(
-        Rect::from_min_max(card.min, Pos2::new(card.min.x + 4.0, card.max.y)),
-        CornerRadius {
-            nw: 5,
-            sw: 5,
-            ne: 0,
-            se: 0,
-        },
-        color,
-    );
+        let fill = if response.hovered() {
+            visuals.widgets.hovered.bg_fill
+        } else {
+            visuals.widgets.noninteractive.weak_bg_fill
+        };
+        painter.rect_filled(card, 5, fill);
+        painter.rect_filled(
+            Rect::from_min_max(card.min, Pos2::new(card.min.x + 4.0, card.max.y)),
+            CornerRadius {
+                nw: 5,
+                sw: 5,
+                ne: 0,
+                se: 0,
+            },
+            color,
+        );
+    }
 
     let text_painter = painter.with_clip_rect(card.shrink2(vec2(2.0, 0.0)));
-    let title_galley = painter.layout_no_wrap(
-        entry.title.clone(),
-        FontId::proportional(15.0),
-        visuals.text_color(),
-    );
+    let title_galley =
+        painter.layout_no_wrap(entry.title.clone(), FontId::proportional(15.0), text_color);
     let title_width = title_galley.size().x;
     text_painter.galley(
         Pos2::new(card.left() + 12.0, center_y - title_galley.size().y / 2.0),
         title_galley,
-        visuals.text_color(),
+        text_color,
     );
     text_painter.text(
         Pos2::new(card.left() + 12.0 + title_width + 10.0, center_y),
         Align2::LEFT_CENTER,
         &entry.detail,
         FontId::proportional(13.0),
-        visuals.weak_text_color(),
+        weak_color,
     );
 
     if response.clicked() {

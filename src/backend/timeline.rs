@@ -100,7 +100,7 @@ pub(crate) fn collect_timeline<'a>(
                     ));
                 }
             }
-            PageData::Note | PageData::Location(_) => {}
+            PageData::Note(_) | PageData::Location(_) => {}
         }
     }
     entries.sort_by(|left, right| {
@@ -119,6 +119,16 @@ pub(crate) fn collect_timeline<'a>(
 /// Day used for ordering: every pre-event day (0 or less) counts as the same one.
 fn sort_day(day: Option<i32>) -> i32 {
     day.map_or(0, |day| day.max(0))
+}
+
+/// Whether a day lies after the project's current day, so it is planned rather
+/// than done. Undated entries and projects without a current day have nothing
+/// planned. Every pre-event day (0 or less) counts as before any current day.
+pub(crate) fn is_planned(day: Option<i32>, current_day: Option<i32>) -> bool {
+    match (day, current_day) {
+        (Some(day), Some(current)) => sort_day(Some(day)) > sort_day(Some(current)),
+        _ => false,
+    }
 }
 
 fn entry(
@@ -189,20 +199,30 @@ pub struct TimelineLayout {
     pub rows: Vec<TimelineRow>,
     pub spans: Vec<ConflictSpan>,
     pub lane_count: usize,
+    /// First row that is planned (after the current day). Every row from here
+    /// down to the undated block is planned. `None` when nothing is planned.
+    pub planned_row: Option<usize>,
 }
 
 /// Turn sorted entries into display rows and conflict bars.
 ///
 /// `entries` must come from [`collect_timeline`] so they are already sorted.
-pub(crate) fn layout_timeline(entries: Vec<TimelineEntry>) -> TimelineLayout {
+pub(crate) fn layout_timeline(
+    entries: Vec<TimelineEntry>,
+    current_day: Option<i32>,
+) -> TimelineLayout {
     let (rows, entry_rows, last_dated_row) = build_rows(&entries);
     let mut spans = build_spans(&entries, &entry_rows, last_dated_row);
     let lane_count = assign_lanes(&mut spans);
+    let planned_row = rows.iter().position(
+        |row| matches!(row, TimelineRow::DayHeader(day) if is_planned(Some(*day), current_day)),
+    );
     TimelineLayout {
         entries,
         rows,
         spans,
         lane_count,
+        planned_row,
     }
 }
 
@@ -425,7 +445,7 @@ mod tests {
         // Sorted by time, then title; -500, -1 and 0 are the same block.
         assert_eq!(titles, vec!["Beta", "Zeta", "Zero", "Alpha", "Day one"]);
 
-        let layout = layout_timeline(entries);
+        let layout = layout_timeline(entries, None);
         assert_eq!(
             layout.rows,
             vec![
@@ -455,7 +475,7 @@ mod tests {
         let far = event("Far", Some(10), None);
         let undated = event("Undated", None, None);
         let entries = collect_timeline([&first, &same_day, &next, &far, &undated]);
-        let layout = layout_timeline(entries);
+        let layout = layout_timeline(entries, None);
         assert_eq!(
             layout.rows,
             vec![
@@ -477,7 +497,7 @@ mod tests {
     fn conflict_span_connects_its_start_and_end_rows() {
         let war = conflict("War", Some((1, Some(0))), Some((3, Some(60))));
         let battle = event("Battle", Some(2), None);
-        let layout = layout_timeline(collect_timeline([&war, &battle]));
+        let layout = layout_timeline(collect_timeline([&war, &battle]), None);
         assert_eq!(layout.spans.len(), 1);
         let span = &layout.spans[0];
         assert!(!span.open_start && !span.open_end);
@@ -493,7 +513,7 @@ mod tests {
         let cold = conflict("Cold war", Some((1, None)), None);
         let battle = event("Battle", Some(5), None);
         let undated = event("Rumor", None, None);
-        let layout = layout_timeline(collect_timeline([&cold, &battle, &undated]));
+        let layout = layout_timeline(collect_timeline([&cold, &battle, &undated]), None);
         let span = &layout.spans[0];
         assert!(span.open_end && !span.open_start);
         let last_dated = layout
@@ -508,7 +528,7 @@ mod tests {
     fn conflict_without_a_start_begins_at_the_top() {
         let fading = conflict("Fading", None, Some((4, None)));
         let early = event("Early", Some(1), None);
-        let layout = layout_timeline(collect_timeline([&fading, &early]));
+        let layout = layout_timeline(collect_timeline([&fading, &early]), None);
         let span = &layout.spans[0];
         assert!(span.open_start && !span.open_end);
         assert_eq!(span.start_row, 0);
@@ -517,7 +537,7 @@ mod tests {
     #[test]
     fn conflict_with_no_days_has_no_span() {
         let nothing = conflict("Nothing", None, None);
-        let layout = layout_timeline(collect_timeline([&nothing]));
+        let layout = layout_timeline(collect_timeline([&nothing]), None);
         assert!(layout.spans.is_empty());
         assert_eq!(layout.lane_count, 0);
     }
@@ -527,7 +547,7 @@ mod tests {
         let first = conflict("First", Some((1, None)), Some((5, None)));
         let second = conflict("Second", Some((3, None)), Some((8, None)));
         let third = conflict("Third", Some((10, None)), Some((12, None)));
-        let layout = layout_timeline(collect_timeline([&first, &second, &third]));
+        let layout = layout_timeline(collect_timeline([&first, &second, &third]), None);
         let lane_of = |title: &str| {
             layout
                 .spans
@@ -539,6 +559,37 @@ mod tests {
         assert_ne!(lane_of("First"), lane_of("Second"));
         assert_eq!(lane_of("Third"), lane_of("First"));
         assert_eq!(layout.lane_count, 2);
+    }
+
+    #[test]
+    fn days_after_the_current_day_are_planned() {
+        use super::is_planned;
+        assert!(is_planned(Some(6), Some(5)));
+        assert!(!is_planned(Some(5), Some(5)));
+        assert!(!is_planned(Some(1), Some(5)));
+        assert!(!is_planned(None, Some(5)));
+        assert!(!is_planned(Some(6), None));
+        // Pre-event days are always in the past, and everything from day 1 on is
+        // planned while the current day is still pre-event.
+        assert!(!is_planned(Some(-3), Some(-10)));
+        assert!(is_planned(Some(1), Some(-10)));
+        assert!(!is_planned(Some(0), Some(0)));
+    }
+
+    #[test]
+    fn planned_row_is_the_first_day_header_after_the_current_day() {
+        let past = event("Past", Some(1), None);
+        let today = event("Today", Some(3), None);
+        let later = event("Later", Some(5), None);
+        let undated = event("Undated", None, None);
+        let entries = collect_timeline([&past, &today, &later, &undated]);
+
+        let layout = layout_timeline(entries.clone(), Some(3));
+        let row = layout.planned_row.expect("planned row");
+        assert_eq!(layout.rows[row], TimelineRow::DayHeader(5));
+
+        assert_eq!(layout_timeline(entries.clone(), Some(5)).planned_row, None);
+        assert_eq!(layout_timeline(entries, None).planned_row, None);
     }
 
     #[test]

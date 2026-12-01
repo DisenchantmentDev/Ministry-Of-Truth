@@ -331,6 +331,23 @@ impl Project {
             .collect()
     }
 
+    /// Player pages whose `nation` field points at the nation page `nation`, by title.
+    pub(crate) fn members_of_nation(&self, nation: Uuid) -> Vec<&PageSummary> {
+        let mut members: Vec<&PageSummary> = self
+            .pages
+            .iter()
+            .filter(|page| match &page.frontmatter.data {
+                PageData::Player(meta) => meta
+                    .nation
+                    .as_deref()
+                    .is_some_and(|link| self.resolve_title(link) == Some(nation)),
+                _ => false,
+            })
+            .collect();
+        members.sort_by_key(|page| page.frontmatter.title.to_lowercase());
+        members
+    }
+
     pub(crate) fn save_page(
         &mut self,
         id: Uuid,
@@ -1027,6 +1044,48 @@ mod tests {
             other => panic!("expected player, got {other:?}"),
         }
         assert_eq!(player.frontmatter.kind(), PageKind::Player);
+        let members = project.members_of_nation(rome);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].frontmatter.id, player_id);
+    }
+
+    #[test]
+    fn members_of_nation_lists_only_matching_players() {
+        let dir = TempDir::new();
+        let mut project = Project::create(&dir.0, "Campaign", None, crate::backend::test_author())
+            .expect("create");
+        let mut make_nation = |title: &str| {
+            project
+                .create_page(
+                    &dir.0.join(NATIONS_DIR),
+                    crate::backend::page::Frontmatter::nation(title.to_owned()),
+                    "",
+                )
+                .expect("nation")
+        };
+        let rome = make_nation("Rome");
+        let carthage = make_nation("Carthage");
+        for (name, nation) in [
+            ("Zeno", Some("rome")),
+            ("Brutus", Some("Rome")),
+            ("Hannibal", Some("Carthage")),
+            ("Drifter", None),
+        ] {
+            let mut fm = crate::backend::page::Frontmatter::player(name.to_owned());
+            fm.player_mut().expect("player").nation = nation.map(str::to_owned);
+            project
+                .create_page(&dir.0.join(PLAYERS_DIR), fm, "")
+                .expect("player");
+        }
+        let titles = |id| {
+            project
+                .members_of_nation(id)
+                .iter()
+                .map(|page| page.frontmatter.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(rome), ["Brutus", "Zeno"]);
+        assert_eq!(titles(carthage), ["Hannibal"]);
     }
 
     fn author(name: &str, color: [u8; 3]) -> crate::backend::Author {

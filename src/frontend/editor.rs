@@ -233,6 +233,12 @@ fn nation_body(
             *nation_tab = NationTab::Relations;
         }
         if ui
+            .selectable_label(*nation_tab == NationTab::Members, "Members")
+            .clicked()
+        {
+            *nation_tab = NationTab::Members;
+        }
+        if ui
             .selectable_label(*nation_tab == NationTab::Map, "Map")
             .clicked()
         {
@@ -243,8 +249,37 @@ fn nation_body(
         NationTab::Notes => notes(ui, project, open, mode, cache, live_markdown, show_blame),
         NationTab::Events => nation_events(ui, project, &open.frontmatter.title),
         NationTab::Relations => nation_relations(ui, project, open),
+        NationTab::Members => nation_members(ui, project, open.frontmatter.id),
         NationTab::Map => nation_maps(ui, project, open.frontmatter.id),
     }
+}
+
+/// Every player whose Nation field points at this nation.
+fn nation_members(ui: &mut egui::Ui, project: &Project, nation: Uuid) -> UiAction {
+    let mut action = UiAction::None;
+    let members = project.members_of_nation(nation);
+    if members.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "No players list this nation. Set the Nation field on a player page.",
+            )
+            .weak(),
+        );
+        return action;
+    }
+    for member in members {
+        ui.horizontal(|ui| {
+            if ui.button(&member.frontmatter.title).clicked() {
+                action = UiAction::OpenPage(member.frontmatter.id);
+            }
+            if let PageData::Player(meta) = &member.frontmatter.data {
+                if meta.death.is_some() {
+                    ui.label(egui::RichText::new("deceased").weak());
+                }
+            }
+        });
+    }
+    action
 }
 
 /// Territory this nation holds on each map, with a shortcut to open the map.

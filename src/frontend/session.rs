@@ -44,6 +44,7 @@ pub enum NationTab {
     Notes,
     Events,
     Relations,
+    Members,
     Map,
 }
 

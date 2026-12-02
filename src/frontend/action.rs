@@ -115,6 +115,11 @@ pub enum UiAction {
         dir: PathBuf,
         name: String,
     },
+    /// Move a leaf note into a folder (relative to the project root).
+    MovePage {
+        id: Uuid,
+        dest: PathBuf,
+    },
     SubmitDeletePage(Uuid),
     SubmitDeleteFolder(PathBuf),
     SubmitImportMap(ImportMapForm),

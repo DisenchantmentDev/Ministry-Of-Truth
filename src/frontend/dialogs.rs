@@ -42,7 +42,11 @@ fn create_page(
     let mut close = false;
     let mut action = UiAction::None;
     let mut open = true;
-    egui::Window::new("New page")
+    // Same compact title bar as floating page windows.
+    let heading = egui::RichText::new("New page").text_style(egui::TextStyle::Button);
+    let frame = egui::Frame::window(ui.style()).inner_margin(egui::Margin::symmetric(8, 2));
+    egui::Window::new(heading)
+        .frame(frame)
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
@@ -54,6 +58,19 @@ fn create_page(
             }
             ui.label("Title");
             let response = ui.text_edit_singleline(&mut title);
+            // Focus the title once when the dialog first appears.
+            let autofocus = egui::Id::new("create_page_autofocus");
+            let needs_focus = ui.ctx().data_mut(|data| {
+                if data.get_temp::<bool>(autofocus).unwrap_or(false) {
+                    false
+                } else {
+                    data.insert_temp(autofocus, true);
+                    true
+                }
+            });
+            if needs_focus {
+                response.request_focus();
+            }
             let enter =
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             if (ui.button("Create").clicked() || enter) && !title.trim().is_empty() {
@@ -70,6 +87,8 @@ fn create_page(
             }
         });
     if close || !open {
+        ui.ctx()
+            .data_mut(|data| data.remove::<bool>(egui::Id::new("create_page_autofocus")));
         (Dialog::None, action)
     } else {
         (

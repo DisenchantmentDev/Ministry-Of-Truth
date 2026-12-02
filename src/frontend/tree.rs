@@ -8,6 +8,22 @@ use crate::backend::{
 use crate::frontend::session::MainView;
 use crate::frontend::{Dialog, ImportMapForm, UiAction};
 
+/// Payload while dragging a leaf note in the project tree.
+#[derive(Clone, Debug)]
+struct TreeDrag {
+    page_id: Uuid,
+    /// Current parent folder (relative). Used to ignore no-op drops.
+    from: PathBuf,
+}
+
+/// Press that may become a drag after [`HOLD_TO_DRAG_SECS`].
+#[derive(Clone, Debug)]
+struct PendingTreeDrag {
+    page_id: Uuid,
+    from: PathBuf,
+    press_time: f64,
+}
+
 /// File is not in the base project yet.
 pub(crate) const AGGREGATE_MISSING: egui::Color32 = egui::Color32::from_rgb(70, 150, 90);
 /// The same path exists in both projects, and the page content differs.
@@ -115,6 +131,11 @@ fn label_size(depth: u8) -> f32 {
     }
 }
 
+/// Extra left inset for leaf notes so they sit a touch deeper than their parent folder.
+const LEAF_INDENT: f32 = 10.0;
+/// Press-and-hold before a note can be dragged to another folder. Shorter presses open it.
+const HOLD_TO_DRAG_SECS: f64 = 0.25;
+
 fn show_node(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8) -> UiAction {
     if node.is_dir {
         show_dir(ui, node, view, depth)
@@ -128,25 +149,36 @@ fn show_dir(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8) 
     let id = ui.id().with(&node.folder);
     let selected = view.page_view && node.page_id.is_some() && node.page_id == view.open_id;
     let mut header_action = UiAction::None;
+    let mut drop_hover = false;
     let label = egui::RichText::new(&node.name).size(label_size(depth));
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
-        .show_header(ui, |ui| {
-            ui.horizontal(|ui| {
-                blame_swatch(ui, view, node.page_id);
-                let response = ui.selectable_label(selected, label);
-                header_action = menu_action(&response, node);
-                if header_action.is_none() && response.clicked() {
-                    header_action = open_node(node);
-                }
+    let mut header =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+            .show_header(ui, |ui| {
+                ui.horizontal(|ui| {
+                    blame_swatch(ui, view, node.page_id);
+                    let response = ui.selectable_label(selected, label);
+                    let (next, hovering) = folder_drop_action(&response, node, ui);
+                    drop_hover = hovering;
+                    header_action = next;
+                    if header_action.is_none() {
+                        header_action = menu_action(&response, node);
+                    }
+                    if header_action.is_none() && response.clicked() {
+                        header_action = open_node(node);
+                    }
+                });
             });
-        })
-        .body(|ui| {
-            let child_depth = depth.saturating_add(1);
-            for child in &node.children {
-                let next = show_node(ui, child, view, child_depth);
-                action = merge(std::mem::replace(&mut action, UiAction::None), next);
-            }
-        });
+    // Expand collapsed folders while a note is held over them (next frame shows children).
+    if drop_hover {
+        header.set_open(true);
+    }
+    header.body(|ui| {
+        let child_depth = depth.saturating_add(1);
+        for child in &node.children {
+            let next = show_node(ui, child, view, child_depth);
+            action = merge(std::mem::replace(&mut action, UiAction::None), next);
+        }
+    });
     merge(header_action, action)
 }
 
@@ -154,15 +186,158 @@ fn show_file(ui: &mut egui::Ui, node: &TreeNode, view: &TreeView<'_>, depth: u8)
     let selected = view.page_view && node.page_id == view.open_id;
     let label = egui::RichText::new(&node.name).size(label_size(depth));
     let mut action = UiAction::None;
+    let Some(page_id) = node.page_id else {
+        return UiAction::None;
+    };
+    let drag_id = ui.id().with("tree_drag").with(page_id);
+    let payload = TreeDrag {
+        page_id,
+        from: node.create_in.clone(),
+    };
+    let dragging = ui.ctx().is_being_dragged(drag_id);
+    if dragging {
+        egui::DragAndDrop::set_payload(ui.ctx(), payload.clone());
+    }
     ui.horizontal(|ui| {
+        ui.add_space(LEAF_INDENT);
         blame_swatch(ui, view, node.page_id);
-        let response = ui.selectable_label(selected, label);
-        action = menu_action(&response, node);
-        if action.is_none() && response.clicked() {
-            action = open_node(node);
+        if dragging {
+            paint_drag_preview(ui, drag_id, selected, label);
+        } else {
+            let response = ui.selectable_label(selected, label);
+            maybe_start_hold_drag(ui, &response, drag_id, payload);
+            action = menu_action(&response, node);
+            if action.is_none() && response.clicked() {
+                action = open_node(node);
+            }
         }
     });
     action
+}
+
+/// Remember a press on a note, and start a drag as soon as it has been held long enough.
+///
+/// State lives in egui temp data so it survives the pointer leaving the label (click-only
+/// widgets drop `is_pointer_button_down_on` once you move), which is what made hold-then-move
+/// feel inconsistent before.
+fn maybe_start_hold_drag(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    drag_id: egui::Id,
+    payload: TreeDrag,
+) {
+    let pending_id = egui::Id::new("mot_tree_pending_drag");
+    let (time, primary_down, primary_pressed, press_start) = ui.input(|input| {
+        (
+            input.time,
+            input.pointer.primary_down(),
+            input.pointer.primary_pressed(),
+            input.pointer.press_start_time(),
+        )
+    });
+
+    if !primary_down {
+        ui.ctx()
+            .data_mut(|data| data.remove::<PendingTreeDrag>(pending_id));
+        return;
+    }
+
+    if response.is_pointer_button_down_on() && primary_pressed {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                pending_id,
+                PendingTreeDrag {
+                    page_id: payload.page_id,
+                    from: payload.from.clone(),
+                    press_time: press_start.unwrap_or(time),
+                },
+            );
+        });
+    }
+
+    let Some(pending) = ui
+        .ctx()
+        .data(|data| data.get_temp::<PendingTreeDrag>(pending_id))
+    else {
+        return;
+    };
+    if pending.page_id != payload.page_id {
+        return;
+    }
+
+    let held = time - pending.press_time;
+    if held < HOLD_TO_DRAG_SECS {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+            HOLD_TO_DRAG_SECS - held,
+        ));
+        return;
+    }
+
+    // Hold finished: start the drag now so a later mouse move cannot lose the press.
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    ui.ctx().set_dragged_id(drag_id);
+    egui::DragAndDrop::set_payload(
+        ui.ctx(),
+        TreeDrag {
+            page_id: pending.page_id,
+            from: pending.from,
+        },
+    );
+    ui.ctx()
+        .data_mut(|data| data.remove::<PendingTreeDrag>(pending_id));
+}
+
+fn paint_drag_preview(
+    ui: &mut egui::Ui,
+    drag_id: egui::Id,
+    selected: bool,
+    label: egui::RichText,
+) {
+    let layer_id = egui::LayerId::new(egui::Order::Tooltip, drag_id);
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().layer_id(layer_id), |ui| {
+            let _ = ui.selectable_label(selected, label);
+        })
+        .response;
+    if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
+        let delta = pointer_pos - response.rect.center();
+        ui.ctx().transform_layer_shapes(
+            layer_id,
+            egui::emath::TSTransform::from_translation(delta),
+        );
+    }
+}
+
+/// Highlight a folder while a note is dragged over it, and emit MovePage on drop.
+/// Returns `(action, hovering_valid_drop)`.
+fn folder_drop_action(
+    response: &egui::Response,
+    node: &TreeNode,
+    ui: &egui::Ui,
+) -> (UiAction, bool) {
+    let accepts = |payload: &TreeDrag| payload.from != node.folder;
+    let hovering = response
+        .dnd_hover_payload::<TreeDrag>()
+        .is_some_and(|payload| accepts(&payload));
+    if hovering {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            3.0,
+            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let action = if let Some(payload) = response.dnd_release_payload::<TreeDrag>()
+        && accepts(&payload)
+    {
+        UiAction::MovePage {
+            id: payload.page_id,
+            dest: node.folder.clone(),
+        }
+    } else {
+        UiAction::None
+    };
+    (action, hovering)
 }
 
 fn blame_swatch(ui: &mut egui::Ui, view: &TreeView<'_>, page_id: Option<Uuid>) {
@@ -480,11 +655,15 @@ fn show_external_file(
     depth: u8,
 ) -> UiAction {
     let label = external_label(node, source, base, depth);
-    let response = ui.selectable_label(false, label);
-    let mut action = external_menu(&response, node, source, base, false);
-    if action.is_none() && response.clicked() {
-        action = preview_node(node, &source.root);
-    }
+    let mut action = UiAction::None;
+    ui.horizontal(|ui| {
+        ui.add_space(LEAF_INDENT);
+        let response = ui.selectable_label(false, label);
+        action = external_menu(&response, node, source, base, false);
+        if action.is_none() && response.clicked() {
+            action = preview_node(node, &source.root);
+        }
+    });
     action
 }
 

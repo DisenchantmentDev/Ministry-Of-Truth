@@ -284,6 +284,7 @@ impl Application {
             UiAction::SubmitCreateFolder { parent, name } => self.create_folder(parent, name),
             UiAction::SubmitRenamePage { id, title } => self.rename_page(id, title),
             UiAction::SubmitRenameFolder { dir, name } => self.rename_folder(dir, name),
+            UiAction::MovePage { id, dest } => self.move_page(id, dest),
             UiAction::SubmitDeletePage(id) => self.delete_page(id),
             UiAction::SubmitDeleteFolder(path) => self.delete_folder(path),
             UiAction::SubmitImportMap(form) => self.import_map(&form),
@@ -823,6 +824,37 @@ impl Application {
         }
         self.session.status = "Renamed folder.".to_owned();
         Ok(())
+    }
+
+    fn move_page(&mut self, id: Uuid, dest: PathBuf) -> Result<()> {
+        self.save_open()?;
+        self.require_project()?.move_page(id, &dest)?;
+        self.refresh_page_path(id);
+        self.session.status = "Moved.".to_owned();
+        Ok(())
+    }
+
+    /// Keep open / floating editors pointed at the file after it moved on disk.
+    fn refresh_page_path(&mut self, id: Uuid) {
+        let Some(path) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.summary(id))
+            .map(|summary| summary.path.clone())
+        else {
+            return;
+        };
+        if let Some(open) = self.session.open.as_mut().filter(|page| page.id == id) {
+            open.path = path.clone();
+        }
+        for page in self
+            .session
+            .floating
+            .iter_mut()
+            .filter(|page| page.open.id == id)
+        {
+            page.open.path = path.clone();
+        }
     }
 
     fn delete_page(&mut self, id: Uuid) -> Result<()> {

@@ -8,30 +8,33 @@ The app is written in Rust with [egui](https://github.com/emilk/egui) and [efram
 
 Roleplay events produce a lot of connected information. This information, as we have found in Ish's state, can be a nightmare to track, and finding a clean solution that prevents information from being lost, but also standardizes the format, has been nearly impossible. Thus, Ministry of Truth was born. 
 
-Ministry of Truth stores each piece of information as a page. Pages hold structured fields (ex. which nation a player belongs to or what day an event happened) as well as a Markdown formatted field for extra notes to be written by the staff member. All information in the structured fields are used to create a structured tree of information, and can also be used to populate a timeline.
+Ministry of Truth stores each piece of information as a page. Pages hold structured fields (ex. which nation a player belongs to or what day an event happened) as well as a Markdown formatted field for extra notes to be written by the staff member. All information in the structured fields are used to create a structured tree of information, and also are automatically populated into a timeline.
 
 ## Current features
 
 ### Projects
 
 - A project is a folder. Creating a project writes a `project.json` file with the project name and an optional Day 1 date.
-- Pages are plain Markdown files with a YAML header. The app reads and writes these files directly, so a project can be copied, backed up, or put under version control.
+- Pages are plain Markdown files with a YAML header. Both notes and the folders that contain them have a markdown file associated with them. The app reads and writes these files directly, so a project can be copied, backed up, or put under version control.
 - The project tree on the left shows folders and pages. Folders and pages can be created, renamed, and deleted.
+- The root folder allows you to set which day is the current day, which changes how the timeline renders certain events
 
 ### Page types
 
-| Type   | Structured fields                                                        |
-|--------|--------------------------------------------------------------------------|
-| Note   | Title and Markdown body only                                             |
-| Nation | Leaders, location, founded day, and relations to other nations           |
-| Player | Nation, Discord name, and death day                                      |
-| Event  | Day, event type, location, nations, and participants                     |
+| Type    | Structured fields                                                        |
+|---------|--------------------------------------------------------------------------|
+| Note    | Title and Markdown body only                                             |
+| Nation  | Leaders, location, founded day, and relations to other nations           |
+| Player  | Nation, Discord name, and death day                                      |
+| Event   | Day, event type, location, nations, and participants                     |
+| Conflict| Start day, end day, nation participants, player participants                    |
+| Location|  N/A                   |
 
 Relations between nations use one of four stances: Allied, Hostile, Neutral, or Vassal.
 
 Event types are Assassination, War, Battle, Diplomacy, and Other.
 
-Templates are available for blank notes, assassinations, wars, players, and nations. Plain events are created from a nation's Events tab.
+Templates are available for blank notes, assassinations, wars, players, nations, conflicts, and locations. Plain events are created from a nation's Events tab.
 
 A nation page has four tabs:
 
@@ -44,7 +47,7 @@ A nation also has a **Map color**. If none is set, the app picks a stable color 
 
 ### Links
 
-- Wiki links use the form `[[Title]]`. A link resolves by page title or by file name.
+- In the markdown editor, use `[[Title]]` format to quickly link to another file in the project. A link resolves by page title or by file name.
 - Clicking a resolved link opens the page. Unresolved links are marked "(missing)" in the preview, and a button creates a note with that title.
 - Renaming a page updates the wiki links, leader lists, nation fields, and event fields that refer to the old title in other pages.
 
@@ -75,11 +78,6 @@ A nation also has a **Map color**. If none is set, the app picks a stable color 
 - Each map is a folder under `maps/` with `map.json` (calibration), the image, and `claims.json` (chunks per nation, stored as runs). Claims refer to nation pages by id, so renaming a nation keeps its territory.
 - Importing Xaero's world map folder (the `.xwmc` region files) is not supported yet. Export an image from Xaero's World Map instead.
 
-### Platforms
-
-- The native desktop app is the main target. It handles folder selection and file access.
-- A web build is set up with Trunk. The web build can display the interface, but it cannot open or create project folders.
-
 ## Planned features
 
 These features are not yet implemented.
@@ -92,8 +90,16 @@ These features are not yet implemented.
 
 ### Ticket import and tracking
 
-- **Ticket import** would bring in requests, reports, or issues externally from ticket bots in discord to help track player requests and lore as an event is happening. This would allow for intake of raw JSON files and to link them to individual players already logged in MoT.
-- **Ticket tracking** would keep a list of open items and their status, and link each item to the nations, players, or events it concerns.
+- **Ticket import** would bring in JSON exports of tickets from Eivlys, State's in-house ticket bot, for built-in tracking and logging of tickets. 
+- Users will be able to categorize these tickets, filter them, and link them to other notes easily by mentioning players involved, quickly creating event notes, and logging the entire ticket conversation locally for quick reference. 
+- If a ticket is unresolved and still open in discord, the ticket will instead take the form of a quick link to the discord channel, allowing the same categorization and planning, but bringing the user to Discord instead of having the ticket locally.
+- Just imagine the Ticket spreadsheet that we had in 2.7, except built in.
+
+### Live collaborative editing
+
+- Be able to share projects with other staff members without manually sharing zip files
+- More or less putting each MoT project onto the cloud.
+- Not entirely sure how this looks yet, but it's a goal to have this
 
 ## Project layout
 
@@ -138,7 +144,7 @@ cargo test
 
 ### Web build
 
-The web build uses [Trunk](https://trunkrs.dev/) and the `wasm32-unknown-unknown` target.
+MoT is not built with the web build in mind,The web build uses [Trunk](https://trunkrs.dev/) and the `wasm32-unknown-unknown` target.
 
 1. Install the target with `rustup target add wasm32-unknown-unknown`.
 2. Install Trunk with `cargo install --locked trunk`.

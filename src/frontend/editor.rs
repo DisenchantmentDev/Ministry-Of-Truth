@@ -515,7 +515,6 @@ fn notes(
     live_markdown: &mut LiveMarkdownState,
     show_blame: bool,
 ) -> UiAction {
-    mode_bar(ui, mode);
     let parent = parent_dir(project, &open.path);
     match *mode {
         EditMode::Edit => {
@@ -533,21 +532,6 @@ fn notes(
             live_markdown::show(ui, project, &parent, &mut open.body, live_markdown, blame)
         }
     }
-}
-
-fn mode_bar(ui: &mut egui::Ui, mode: &mut EditMode) {
-    ui.horizontal(|ui| {
-        for (value, label) in [
-            (EditMode::Live, "Edit"),
-            (EditMode::Edit, "Raw"),
-            (EditMode::Split, "Split"),
-            (EditMode::Preview, "Preview"),
-        ] {
-            if ui.selectable_label(*mode == value, label).clicked() {
-                *mode = value;
-            }
-        }
-    });
 }
 
 fn split_view(

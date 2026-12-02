@@ -9,8 +9,8 @@ use crate::backend::{
     instantiate, parse_start_date, same_folder, split_lines,
 };
 use crate::frontend::{
-    AggregationSource, Dialog, FloatingPage, ImportMapForm, ImportSelection, MainView, MapSession,
-    NationTab, OpenPage, Session, UiAction, pick_folder, show_launch, show_project,
+    AggregationSource, Dialog, EditMode, FloatingPage, ImportMapForm, ImportSelection, MainView,
+    MapSession, NationTab, OpenPage, Session, UiAction, pick_folder, show_launch, show_project,
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -183,6 +183,23 @@ impl Application {
                 }
             });
             ui.menu_button("View", |ui| {
+                ui.add_enabled_ui(in_project, |ui| {
+                    let mut mode = self.session.mode;
+                    for (value, label) in [
+                        (EditMode::Live, "Edit"),
+                        (EditMode::Edit, "Raw"),
+                        (EditMode::Split, "Split"),
+                        (EditMode::Preview, "Preview"),
+                    ] {
+                        if ui.selectable_value(&mut mode, value, label).changed() {
+                            self.session.mode = mode;
+                            for page in &mut self.session.floating {
+                                page.mode = mode;
+                            }
+                        }
+                    }
+                });
+                ui.separator();
                 let mut show_blame = self.show_blame;
                 if ui.checkbox(&mut show_blame, "Blame highlighting").changed() {
                     actions.push(UiAction::SetBlameHighlight(show_blame));
@@ -488,6 +505,7 @@ impl Application {
         }
         let page = self.load_existing(id)?;
         let mut floating = FloatingPage::from_page(page);
+        floating.mode = self.session.mode;
         floating.open = self.open_from_open(floating.open);
         self.session.floating.push(floating);
         Ok(())

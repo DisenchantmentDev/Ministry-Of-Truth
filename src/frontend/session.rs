@@ -28,7 +28,7 @@ pub enum EditMode {
     Edit,
     Preview,
     Split,
-    /// Styled source editing, shown as the "Edit" tab.
+    /// Styled source editing, shown as "Edit" in the View menu.
     Live,
 }
 

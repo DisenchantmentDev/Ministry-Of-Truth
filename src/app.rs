@@ -9,8 +9,8 @@ use crate::backend::{
     instantiate, parse_start_date, same_folder, split_lines,
 };
 use crate::frontend::{
-    AggregationSource, Dialog, FloatingPage, ImportMapForm, ImportSelection, MainView, MapSession,
-    NationTab, OpenPage, Session, UiAction, pick_folder, show_launch, show_project,
+    AggregationSource, Dialog, EditMode, FloatingPage, ImportMapForm, ImportSelection, MainView,
+    MapSession, NationTab, OpenPage, Session, UiAction, pick_folder, show_launch, show_project,
 };
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -183,6 +183,23 @@ impl Application {
                 }
             });
             ui.menu_button("View", |ui| {
+                ui.add_enabled_ui(in_project, |ui| {
+                    let mut mode = self.session.mode;
+                    for (value, label) in [
+                        (EditMode::Live, "Edit"),
+                        (EditMode::Edit, "Raw"),
+                        (EditMode::Split, "Split"),
+                        (EditMode::Preview, "Preview"),
+                    ] {
+                        if ui.selectable_value(&mut mode, value, label).changed() {
+                            self.session.mode = mode;
+                            for page in &mut self.session.floating {
+                                page.mode = mode;
+                            }
+                        }
+                    }
+                });
+                ui.separator();
                 let mut show_blame = self.show_blame;
                 if ui.checkbox(&mut show_blame, "Blame highlighting").changed() {
                     actions.push(UiAction::SetBlameHighlight(show_blame));
@@ -212,7 +229,9 @@ impl Application {
             WindowState::Landing => {
                 let last =
                     (!self.project_dir.as_os_str().is_empty()).then(|| self.project_dir.clone());
-                vec![show_launch(ui, &mut self.session, last.as_deref())]
+                let mut actions = vec![show_launch(ui, &mut self.session, last.as_deref())];
+                actions.push(crate::frontend::show_dialogs(ui, &mut self.session.dialog));
+                actions
             }
             WindowState::Project => show_project(ui, self),
         }
@@ -284,6 +303,7 @@ impl Application {
             UiAction::SubmitCreateFolder { parent, name } => self.create_folder(parent, name),
             UiAction::SubmitRenamePage { id, title } => self.rename_page(id, title),
             UiAction::SubmitRenameFolder { dir, name } => self.rename_folder(dir, name),
+            UiAction::MovePage { id, dest } => self.move_page(id, dest),
             UiAction::SubmitDeletePage(id) => self.delete_page(id),
             UiAction::SubmitDeleteFolder(path) => self.delete_folder(path),
             UiAction::SubmitImportMap(form) => self.import_map(&form),
@@ -487,6 +507,7 @@ impl Application {
         }
         let page = self.load_existing(id)?;
         let mut floating = FloatingPage::from_page(page);
+        floating.mode = self.session.mode;
         floating.open = self.open_from_open(floating.open);
         self.session.floating.push(floating);
         Ok(())
@@ -823,6 +844,37 @@ impl Application {
         }
         self.session.status = "Renamed folder.".to_owned();
         Ok(())
+    }
+
+    fn move_page(&mut self, id: Uuid, dest: PathBuf) -> Result<()> {
+        self.save_open()?;
+        self.require_project()?.move_page(id, &dest)?;
+        self.refresh_page_path(id);
+        self.session.status = "Moved.".to_owned();
+        Ok(())
+    }
+
+    /// Keep open / floating editors pointed at the file after it moved on disk.
+    fn refresh_page_path(&mut self, id: Uuid) {
+        let Some(path) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.summary(id))
+            .map(|summary| summary.path.clone())
+        else {
+            return;
+        };
+        if let Some(open) = self.session.open.as_mut().filter(|page| page.id == id) {
+            open.path = path.clone();
+        }
+        for page in self
+            .session
+            .floating
+            .iter_mut()
+            .filter(|page| page.open.id == id)
+        {
+            page.open.path = path.clone();
+        }
     }
 
     fn delete_page(&mut self, id: Uuid) -> Result<()> {

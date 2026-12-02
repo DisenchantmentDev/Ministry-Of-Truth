@@ -683,6 +683,39 @@ impl Project {
         Ok(())
     }
 
+    /// Move a leaf note into `dest_rel` (relative to the project root). Folder
+    /// index pages stay with their folder; empty `dest_rel` is the project root.
+    pub(crate) fn move_page(&mut self, id: Uuid, dest_rel: &Path) -> Result<()> {
+        if !dest_rel.as_os_str().is_empty() && !is_safe_relative(dest_rel) {
+            return Err(MotError::new("destination is outside the project"));
+        }
+        let (old_path, title) = {
+            let summary = self
+                .summary(id)
+                .ok_or_else(|| MotError::new("page is not in the project"))?;
+            (
+                summary.path.clone(),
+                summary.frontmatter.title.clone(),
+            )
+        };
+        if old_path.file_name().is_some_and(|name| name == "index.md") {
+            return Err(MotError::new(
+                "folder notes cannot be moved; rename or move the folder instead",
+            ));
+        }
+        let dest_dir = self.root.join(dest_rel);
+        if !dest_dir.is_dir() {
+            return Err(MotError::new("destination folder does not exist"));
+        }
+        let new_path = page_file_path(&dest_dir, &title, Some(&old_path));
+        if new_path == old_path {
+            return Ok(());
+        }
+        fs::rename(&old_path, &new_path)?;
+        self.rescan()?;
+        Ok(())
+    }
+
     fn destination_path(&self, current: &Path, title: &str) -> PathBuf {
         if current.file_name().is_some_and(|name| name == "index.md") {
             return current.to_path_buf();
@@ -1335,6 +1368,49 @@ mod tests {
         assert_eq!(
             base.aggregate_status(&source, std::path::Path::new("Nations/missing.md")),
             AggregateStatus::Missing
+        );
+    }
+
+    #[test]
+    fn move_page_relocates_leaf_note_and_rejects_folder_index() {
+        let dir = TempDir::new();
+        let mut project = Project::create(&dir.0, "Campaign", None, crate::backend::test_author())
+            .expect("create");
+        let note = project
+            .create_page(
+                &dir.0.join(NATIONS_DIR),
+                crate::backend::page::Frontmatter::note("Rome".to_owned()),
+                "body",
+            )
+            .expect("note");
+        let folder = project
+            .create_folder(std::path::Path::new(""), "Archive")
+            .expect("folder");
+
+        project
+            .move_page(note, std::path::Path::new("Archive"))
+            .expect("move");
+        let moved = project.summary(note).expect("summary");
+        assert_eq!(
+            project.relative(&moved.path),
+            std::path::Path::new("Archive/rome.md")
+        );
+        assert!(moved.path.is_file());
+        assert!(!dir.0.join(NATIONS_DIR).join("rome.md").exists());
+
+        project
+            .move_page(note, std::path::Path::new(""))
+            .expect("move to root");
+        assert_eq!(
+            project.relative(&project.summary(note).expect("summary").path),
+            std::path::Path::new("rome.md")
+        );
+
+        assert!(
+            project
+                .move_page(folder, std::path::Path::new(NATIONS_DIR))
+                .is_err(),
+            "index.md folder notes cannot be dragged as files"
         );
     }
 }

@@ -174,6 +174,8 @@ impl Frontmatter {
                 drop_orphan_time(meta.death, &mut meta.death_time);
                 meta.nation = trimmed_option(meta.nation.take());
                 meta.discord = trimmed_option(meta.discord.take());
+                meta.minecraft_username = trimmed_option(meta.minecraft_username.take());
+                meta.minecraft_uuid = trimmed_option(meta.minecraft_uuid.take());
             }
             PageData::Event(meta) => {
                 drop_orphan_time(meta.day, &mut meta.time);
@@ -264,6 +266,10 @@ struct StoredFrontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discord: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    minecraft_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minecraft_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     death: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     death_time: Option<u32>,
@@ -308,6 +314,8 @@ impl StoredFrontmatter {
             color: None,
             nation: None,
             discord: None,
+            minecraft_username: None,
+            minecraft_uuid: None,
             death: None,
             death_time: None,
             day: None,
@@ -338,6 +346,8 @@ impl StoredFrontmatter {
             PageData::Player(meta) => {
                 stored.nation.clone_from(&meta.nation);
                 stored.discord.clone_from(&meta.discord);
+                stored.minecraft_username.clone_from(&meta.minecraft_username);
+                stored.minecraft_uuid.clone_from(&meta.minecraft_uuid);
                 stored.death = meta.death;
                 stored.death_time = meta.death_time;
             }
@@ -380,6 +390,8 @@ impl StoredFrontmatter {
             PageKind::Player => PageData::Player(PlayerMeta {
                 nation: self.nation,
                 discord: self.discord,
+                minecraft_username: self.minecraft_username,
+                minecraft_uuid: self.minecraft_uuid,
                 death: self.death,
                 death_time: self.death_time,
             }),
@@ -487,6 +499,8 @@ mod tests {
             let meta = player.player_mut().expect("player");
             meta.nation = Some("Rome".to_owned());
             meta.discord = Some("caesar".to_owned());
+            meta.minecraft_username = Some("CaesarMC".to_owned());
+            meta.minecraft_uuid = Some("11111111-2222-3333-4444-555555555555".to_owned());
             meta.death = Some(4);
             meta.death_time = Some(125);
         }

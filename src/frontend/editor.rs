@@ -122,9 +122,10 @@ fn page_contents(
 }
 
 fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction {
-    let id = open.frontmatter.id;
-    match &mut open.frontmatter.data {
-        PageData::Note(meta) => {
+    let page_id = open.frontmatter.id;
+    let kind = open.frontmatter.kind();
+    if matches!(&open.frontmatter.data, PageData::Note(_)) {
+        if let PageData::Note(meta) = &mut open.frontmatter.data {
             fields::optional_day(ui, "Current day", &mut meta.current_day);
             ui.label(
                 egui::RichText::new(
@@ -133,10 +134,110 @@ fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction
                 .small()
                 .weak(),
             );
-            UiAction::None
         }
-        PageData::Nation(meta) => {
-            let leaders = fields::string_list(
+        return UiAction::None;
+    }
+
+    fields::with_force_show(ui, page_id, |ui, forced| {
+        fields::sync_force_show(kind, &open.frontmatter.data, forced);
+        let mut action = UiAction::None;
+        for field in fields::HeaderField::all_for(kind) {
+            if !fields::is_visible(*field, kind, &open.frontmatter.data, forced) {
+                continue;
+            }
+            let can_dismiss = !field.is_default(kind);
+            action = merge(
+                action,
+                render_header_field(ui, project, open, *field, can_dismiss, forced),
+            );
+        }
+        if let Some(picked) =
+            fields::add_field_menu(ui, kind, &open.frontmatter.data, forced)
+        {
+            picked.reveal(&mut open.frontmatter.data);
+            forced.insert(picked);
+        }
+        action
+    })
+}
+
+fn render_header_field(
+    ui: &mut egui::Ui,
+    project: &Project,
+    open: &mut OpenPage,
+    field: fields::HeaderField,
+    can_dismiss: bool,
+    forced: &mut std::collections::BTreeSet<fields::HeaderField>,
+) -> UiAction {
+    let id = open.frontmatter.id;
+    let mut action = UiAction::None;
+    let mut dismiss = false;
+    let dismiss_flag = can_dismiss.then_some(&mut dismiss);
+
+    match (&mut open.frontmatter.data, field) {
+        (PageData::Player(meta), fields::HeaderField::Nation) => {
+            ui.horizontal(|ui| {
+                fields::optional_link(ui, project, &[PageKind::Nation], "Nation", &mut meta.nation);
+                if let Some(nation) = meta.nation.clone() {
+                    if let Some(page) = project.resolve_title(&nation) {
+                        if ui
+                            .add(egui::Button::new("↗").frame(false).small())
+                            .on_hover_text("Open nation")
+                            .clicked()
+                        {
+                            action = UiAction::OpenPage(page);
+                        }
+                    }
+                }
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
+                    }
+                }
+            });
+        }
+        (PageData::Player(meta), fields::HeaderField::Discord) => {
+            ui.horizontal(|ui| {
+                fields::optional_text(ui, "Discord", &mut meta.discord);
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
+                    }
+                }
+            });
+        }
+        (PageData::Player(meta), fields::HeaderField::MinecraftUsername) => {
+            ui.horizontal(|ui| {
+                fields::optional_text(ui, "Minecraft username", &mut meta.minecraft_username);
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
+                    }
+                }
+            });
+        }
+        (PageData::Player(meta), fields::HeaderField::MinecraftUuid) => {
+            ui.horizontal(|ui| {
+                fields::optional_text(ui, "Minecraft UUID", &mut meta.minecraft_uuid);
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
+                    }
+                }
+            });
+        }
+        (PageData::Player(meta), fields::HeaderField::DeathDay) => {
+            ui.horizontal(|ui| {
+                fields::optional_day_time(ui, "Death day", &mut meta.death, &mut meta.death_time);
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
+                    }
+                }
+            });
+        }
+        (PageData::Nation(meta), fields::HeaderField::Leaders) => {
+            action = fields::string_list(
                 ui,
                 "leaders",
                 "Leaders",
@@ -144,53 +245,102 @@ fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction
                 project,
                 &[PageKind::Player],
             );
-            fields::link_text(ui, project, &LOCATION_KINDS, "Location", &mut meta.location);
-            fields::optional_day_time(ui, "Founded day", &mut meta.founded, &mut meta.founded_time);
-            fields::nation_color(ui, id, meta);
-            leaders
         }
-        PageData::Player(meta) => {
-            fields::optional_link(ui, project, &[PageKind::Nation], "Nation", &mut meta.nation);
-            if let Some(nation) = meta.nation.clone() {
-                if let Some(page) = project.resolve_title(&nation) {
-                    if ui.button("Open nation").clicked() {
-                        return UiAction::OpenPage(page);
+        (PageData::Nation(meta), fields::HeaderField::Location) => {
+            fields::link_text(ui, project, &LOCATION_KINDS, "Location", &mut meta.location);
+        }
+        (PageData::Nation(meta), fields::HeaderField::FoundedDay) => {
+            fields::default_day_time(
+                ui,
+                "Founded day",
+                &mut meta.founded,
+                &mut meta.founded_time,
+                "unset",
+            );
+        }
+        (PageData::Nation(meta), fields::HeaderField::MapColor) => {
+            fields::nation_color(ui, id, meta);
+        }
+        (PageData::Event(meta), fields::HeaderField::Day) => {
+            fields::default_day_time(ui, "Day", &mut meta.day, &mut meta.time, "unset");
+        }
+        (PageData::Event(meta), fields::HeaderField::EventType) => {
+            fields::event_type(ui, &mut meta.event_type);
+        }
+        (PageData::Event(meta), fields::HeaderField::EventLocation) => {
+            ui.horizontal(|ui| {
+                fields::link_text(ui, project, &LOCATION_KINDS, "Location", &mut meta.location);
+                if let Some(flag) = dismiss_flag {
+                    if dismiss_clicked(ui) {
+                        *flag = true;
                     }
                 }
-            }
-            fields::optional_text(ui, "Discord", &mut meta.discord);
-            fields::optional_day_time(ui, "Death day", &mut meta.death, &mut meta.death_time);
-            UiAction::None
+            });
         }
-        PageData::Event(meta) => {
-            fields::optional_day_time(ui, "Day", &mut meta.day, &mut meta.time);
-            fields::event_type(ui, &mut meta.event_type);
-            fields::link_text(ui, project, &LOCATION_KINDS, "Location", &mut meta.location);
-            let nations = fields::string_list(
+        (PageData::Event(meta), fields::HeaderField::EventNations) => {
+            action = fields::string_list_dismissable(
                 ui,
                 "nations",
                 "Nations",
                 &mut meta.nations,
                 project,
                 &[PageKind::Nation],
+                dismiss_flag,
             );
-            let participants = fields::string_list(
+        }
+        (PageData::Event(meta), fields::HeaderField::Participants) => {
+            action = fields::string_list_dismissable(
                 ui,
                 "participants",
                 "Participants",
                 &mut meta.participants,
                 project,
                 &[PageKind::Player, PageKind::Nation],
+                dismiss_flag,
             );
-            merge(nations, participants)
         }
-        PageData::Conflict(meta) => {
-            fields::optional_day_time(ui, "Start day", &mut meta.start, &mut meta.start_time);
-            fields::optional_day_time(ui, "End day", &mut meta.end, &mut meta.end_time);
-            if meta.end.is_none() {
-                ui.label(egui::RichText::new("No end day: ongoing").small().weak());
-            }
-            let groups = fields::string_list(
+        (PageData::Conflict(meta), fields::HeaderField::StartDay) => {
+            fields::default_day_time(
+                ui,
+                "Start day",
+                &mut meta.start,
+                &mut meta.start_time,
+                "unset",
+            );
+        }
+        (PageData::Conflict(meta), fields::HeaderField::EndDay) => {
+            fields::default_day_time(
+                ui,
+                "End day",
+                &mut meta.end,
+                &mut meta.end_time,
+                "ongoing",
+            );
+        }
+        (PageData::Conflict(meta), fields::HeaderField::ConflictGroups) => {
+            action = fields::string_list_dismissable(
+                ui,
+                "groups",
+                "Groups",
+                &mut meta.groups,
+                project,
+                &[PageKind::Nation],
+                dismiss_flag,
+            );
+        }
+        (PageData::Conflict(meta), fields::HeaderField::Individuals) => {
+            action = fields::string_list_dismissable(
+                ui,
+                "individuals",
+                "Individuals",
+                &mut meta.individuals,
+                project,
+                &[PageKind::Player],
+                dismiss_flag,
+            );
+        }
+        (PageData::Location(meta), fields::HeaderField::Groups) => {
+            action = fields::string_list(
                 ui,
                 "groups",
                 "Groups",
@@ -198,25 +348,21 @@ fn header(ui: &mut egui::Ui, project: &Project, open: &mut OpenPage) -> UiAction
                 project,
                 &[PageKind::Nation],
             );
-            let individuals = fields::string_list(
-                ui,
-                "individuals",
-                "Individuals",
-                &mut meta.individuals,
-                project,
-                &[PageKind::Player],
-            );
-            merge(groups, individuals)
         }
-        PageData::Location(meta) => fields::string_list(
-            ui,
-            "groups",
-            "Groups",
-            &mut meta.groups,
-            project,
-            &[PageKind::Nation],
-        ),
+        _ => {}
     }
+
+    if dismiss {
+        field.clear(&mut open.frontmatter.data);
+        forced.remove(&field);
+    }
+    action
+}
+
+fn dismiss_clicked(ui: &mut egui::Ui) -> bool {
+    ui.add(egui::Button::new("×").frame(false).small())
+        .on_hover_text("Remove field")
+        .clicked()
 }
 
 fn nation_body(
@@ -369,7 +515,6 @@ fn notes(
     live_markdown: &mut LiveMarkdownState,
     show_blame: bool,
 ) -> UiAction {
-    mode_bar(ui, mode);
     let parent = parent_dir(project, &open.path);
     match *mode {
         EditMode::Edit => {
@@ -387,21 +532,6 @@ fn notes(
             live_markdown::show(ui, project, &parent, &mut open.body, live_markdown, blame)
         }
     }
-}
-
-fn mode_bar(ui: &mut egui::Ui, mode: &mut EditMode) {
-    ui.horizontal(|ui| {
-        for (value, label) in [
-            (EditMode::Live, "Edit"),
-            (EditMode::Edit, "Raw"),
-            (EditMode::Split, "Split"),
-            (EditMode::Preview, "Preview"),
-        ] {
-            if ui.selectable_label(*mode == value, label).clicked() {
-                *mode = value;
-            }
-        }
-    });
 }
 
 fn split_view(

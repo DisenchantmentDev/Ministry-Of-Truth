@@ -229,7 +229,9 @@ impl Application {
             WindowState::Landing => {
                 let last =
                     (!self.project_dir.as_os_str().is_empty()).then(|| self.project_dir.clone());
-                vec![show_launch(ui, &mut self.session, last.as_deref())]
+                let mut actions = vec![show_launch(ui, &mut self.session, last.as_deref())];
+                actions.push(crate::frontend::show_dialogs(ui, &mut self.session.dialog));
+                actions
             }
             WindowState::Project => show_project(ui, self),
         }

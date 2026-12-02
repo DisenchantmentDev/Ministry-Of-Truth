@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use egui_commonmark::CommonMarkCache;
 use uuid::Uuid;
 
-use crate::backend::{BlameSpan, DEFAULT_AUTHOR_COLOR, Frontmatter, Page, Project};
+use crate::backend::{BlameSpan, Frontmatter, Page, Project};
 use crate::frontend::Dialog;
 use crate::frontend::live_markdown::LiveMarkdownState;
 use crate::frontend::map_state::MapSession;
@@ -158,10 +158,6 @@ pub struct Session {
     pub floating: Vec<FloatingPage>,
     /// The map open in the Map view, if any.
     pub map: Option<MapSession>,
-    pub new_name: String,
-    pub new_date: String,
-    pub new_author: String,
-    pub new_author_color: [u8; 3],
     pub sources: Vec<AggregationSource>,
     /// External pages open in floating windows during aggregation.
     pub imports: Vec<ImportSelection>,
@@ -179,10 +175,6 @@ impl Default for Session {
             live_markdown: LiveMarkdownState::default(),
             floating: Vec::new(),
             map: None,
-            new_name: String::new(),
-            new_date: String::new(),
-            new_author: String::new(),
-            new_author_color: DEFAULT_AUTHOR_COLOR,
             sources: Vec::new(),
             imports: Vec::new(),
         }

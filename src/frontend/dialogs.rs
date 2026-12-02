@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use uuid::Uuid;
 
-use crate::backend::TemplateKind;
-use crate::frontend::{Dialog, ImportMapForm, UiAction, pick_image};
+use crate::backend::{TemplateKind, parse_start_date};
+use crate::frontend::{Dialog, ImportMapForm, UiAction, pick_folder, pick_image};
 
 pub(crate) fn show(ui: &mut egui::Ui, dialog: &mut Dialog) -> UiAction {
     let current = std::mem::take(dialog);
@@ -29,7 +29,129 @@ fn render(ui: &mut egui::Ui, dialog: Dialog) -> (Dialog, UiAction) {
         Dialog::ImportMap(form) => import_map(ui, form),
         Dialog::DeleteMap { slug, name } => confirm_delete_map(ui, slug, name),
         Dialog::SetAuthor { name, color } => set_author(ui, name, color),
+        Dialog::CreateProject {
+            name,
+            date,
+            author_name,
+            author_color,
+            error,
+        } => create_project(ui, name, date, author_name, author_color, error),
     }
+}
+
+fn create_project(
+    ui: &mut egui::Ui,
+    mut name: String,
+    mut date: String,
+    mut author_name: String,
+    mut author_color: [u8; 3],
+    mut error: String,
+) -> (Dialog, UiAction) {
+    let mut close = false;
+    let mut action = UiAction::None;
+    let mut open = true;
+    egui::Window::new("Create project")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            ui.set_width(360.0);
+            ui.label("Event name");
+            let name_response = ui.add(
+                egui::TextEdit::singleline(&mut name)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Event name"),
+            );
+            let autofocus = egui::Id::new("create_project_autofocus");
+            let needs_focus = ui.ctx().data_mut(|data| {
+                if data.get_temp::<bool>(autofocus).unwrap_or(false) {
+                    false
+                } else {
+                    data.insert_temp(autofocus, true);
+                    true
+                }
+            });
+            if needs_focus {
+                name_response.request_focus();
+            }
+            ui.add_space(6.0);
+            ui.label("Day 1 date (optional)");
+            ui.add(
+                egui::TextEdit::singleline(&mut date)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("YYYY-MM-DD"),
+            );
+            ui.add_space(6.0);
+            ui.label("Your name");
+            ui.add(
+                egui::TextEdit::singleline(&mut author_name)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Author name"),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                ui.color_edit_button_srgb(&mut author_color);
+            });
+            if !error.is_empty() {
+                ui.add_space(6.0);
+                ui.colored_label(ui.visuals().warn_fg_color, &error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() {
+                    match validate_create_project(&name, &date, &author_name) {
+                        Ok(()) => {
+                            if let Some(folder) = pick_folder() {
+                                action = UiAction::CreateProject {
+                                    folder,
+                                    name: name.clone(),
+                                    date: date.clone(),
+                                    author_name: author_name.clone(),
+                                    author_color,
+                                };
+                                close = true;
+                            } else {
+                                error = "No folder selected.".to_owned();
+                            }
+                        }
+                        Err(message) => error = message,
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close || !open {
+        ui.ctx()
+            .data_mut(|data| data.remove::<bool>(egui::Id::new("create_project_autofocus")));
+        (Dialog::None, action)
+    } else {
+        (
+            Dialog::CreateProject {
+                name,
+                date,
+                author_name,
+                author_color,
+                error,
+            },
+            action,
+        )
+    }
+}
+
+fn validate_create_project(name: &str, date: &str, author_name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("Enter an event name.".to_owned());
+    }
+    if let Err(err) = parse_start_date(date) {
+        return Err(err.to_string());
+    }
+    if author_name.trim().is_empty() {
+        return Err("Enter your name.".to_owned());
+    }
+    Ok(())
 }
 
 fn create_page(

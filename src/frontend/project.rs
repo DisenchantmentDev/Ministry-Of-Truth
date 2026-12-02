@@ -3,7 +3,6 @@ use crate::backend::Project;
 use crate::frontend::UiAction;
 use crate::frontend::aggregation;
 use crate::frontend::blame_key;
-use crate::frontend::dialogs;
 use crate::frontend::editor;
 use crate::frontend::floating;
 use crate::frontend::import_view;
@@ -76,7 +75,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut Application) -> Vec<UiAction> {
         if app.show_blame_key && !blame_key::show(ui, project, &app.session.sources) {
             actions.push(UiAction::SetBlameKey(false));
         }
-        actions.push(dialogs::show(ui, &mut app.session.dialog));
+        actions.push(crate::frontend::show_dialogs(ui, &mut app.session.dialog));
     }
     app.project = project;
     actions

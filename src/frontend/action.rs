@@ -42,6 +42,14 @@ pub enum Dialog {
         name: String,
         color: [u8; 3],
     },
+    /// Landing-page form for creating a new project folder.
+    CreateProject {
+        name: String,
+        date: String,
+        author_name: String,
+        author_color: [u8; 3],
+        error: String,
+    },
 }
 
 /// Fields of the "Import map" dialog. Numbers stay as text until submitted.

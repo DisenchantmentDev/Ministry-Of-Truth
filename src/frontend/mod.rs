@@ -21,6 +21,7 @@ mod timeline_view;
 mod tree;
 
 pub(crate) use action::{Dialog, ImportMapForm, UiAction};
+pub(crate) use dialogs::show as show_dialogs;
 pub(crate) use files::pick_folder;
 pub(crate) use files::pick_image;
 pub(crate) use launch::show as show_launch;
